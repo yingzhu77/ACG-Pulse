@@ -126,11 +126,12 @@ export function applyAnalysisFilters(
   filters: AnalysisFilters
 ): void {
   const analysis: PrismaWhereClause = {};
-  const category = filters.category ? String(filters.category) : '';
+  const categories = toArray(filters.category);
   const importance = filters.importance ? String(filters.importance) : '';
   const visibility = filters.visibility ? String(filters.visibility) : '';
 
-  if (category) analysis.category = category;
+  if (categories.length === 1) analysis.category = categories[0];
+  if (categories.length > 1) analysis.category = { in: categories };
   if (importance) {
     analysis.importance = normalizeImportance(importance) === 'high' ? { in: ['high', 'urgent'] } : normalizeImportance(importance);
   }
@@ -147,7 +148,7 @@ export function applyAnalysisFilters(
   }
 
   analysis.visibility = 'public';
-  if (Object.keys(analysis).length > 1 || category || importance) {
+  if (Object.keys(analysis).length > 1) {
     appendAnd(where, { analysis: { is: analysis } });
     return;
   }

@@ -5,11 +5,13 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -71,6 +73,23 @@ class TrialDBTest(unittest.TestCase):
         files = sorted((self.trial / 'backups').glob('trial-*.db'))
         self.assertEqual(len(files), 1)
         return files[0]
+
+    def test_interrupted_publication_leaves_no_incomplete_backup(self):
+        write_snapshot = runpy.run_path(str(SCRIPT))['write_snapshot']
+        folder = self.trial / 'backups'
+        link = os.link
+        calls = []
+
+        def fail_second_link(source, target):
+            calls.append(target)
+            if len(calls) == 2:
+                raise OSError('simulated full disk')
+            link(source, target)
+
+        with patch('os.link', side_effect=fail_second_link), self.assertRaises(OSError):
+            write_snapshot(self.db, folder, 'trial')
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(list(folder.iterdir()), [])
 
     def test_online_snapshot_includes_committed_wal_not_open_transaction(self):
         with closing(sqlite3.connect(self.db)) as writer:

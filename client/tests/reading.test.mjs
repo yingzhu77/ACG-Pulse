@@ -15,16 +15,60 @@ async function loadSource(name) {
 const { FEATURED_GAME_KEY, readFeaturedGame, writeFeaturedGame, resolveFeaturedGame } = await loadSource('featuredPreference');
 const { distinctImpact } = await loadSource('readingCopy');
 const { createEventReadState } = await loadSource('eventReadState');
+const { createFavoriteStore, LEGACY_FAVORITES_KEY } = await loadSource('favoriteStore');
+const { storedValue } = await loadSource('storedValue');
 
 function memoryStorage() {
   const values = new Map();
   const storage = () => ({
+    get length() { return values.size; },
+    key: index => [...values.keys()][index] ?? null,
     getItem: key => values.get(key) ?? null,
     setItem: (key, value) => values.set(key, value),
     removeItem: key => values.delete(key)
   });
   return { storage, values };
 }
+
+test('favorites from open tabs merge, with legacy IDs, removal and canonical aliases preserved on reopen', () => {
+  const { storage, values } = memoryStorage();
+  values.set(LEGACY_FAVORITES_KEY, JSON.stringify(['legacy', 'first', 'legacy']));
+  const a = createFavoriteStore(storage), b = createFavoriteStore(storage);
+  assert.deepEqual(a.list(), ['legacy', 'first']);
+  assert.deepEqual(b.list(), a.list());
+  a.save('a', true);
+  b.save('b', true);
+  b.resolveAliases(new Map([['legacy', 'canonical']]));
+  a.save('first', false);
+  assert.deepEqual(createFavoriteStore(storage).list(), ['canonical', 'a', 'b']);
+  b.save('b', false);
+  assert.deepEqual(a.list(), ['canonical', 'a']);
+});
+
+test('denied storage keeps tab preferences, session changes and bookmarks usable', () => {
+  const denied = () => { throw new Error('blocked'); };
+  const tab = storedValue('test', denied);
+  assert.equal(tab.get(), null);
+  tab.set('local');
+  assert.equal(tab.get(), 'local');
+  tab.clear();
+  assert.equal(tab.get(), null);
+  const bookmarks = createFavoriteStore(denied);
+  bookmarks.save('article', true);
+  assert.deepEqual(bookmarks.list(), ['article']);
+  bookmarks.save('article', false);
+  assert.deepEqual(bookmarks.list(), []);
+});
+
+test('a full store cannot remove a legacy bookmark before its replacement is durable', () => {
+  const { storage, values } = memoryStorage();
+  values.set(LEGACY_FAVORITES_KEY, JSON.stringify(['old']));
+  const full = () => ({ ...storage(), setItem() { throw new Error('full'); } });
+  const tab = createFavoriteStore(full);
+  assert.equal(tab.resolveAliases(new Map([['old', 'canonical']])), false);
+  assert.deepEqual(tab.list(), ['old']);
+  assert.deepEqual(createFavoriteStore(storage).list(), ['old']);
+});
 
 test('read events reopen only for unseen substantive reports, including simultaneous updates', () => {
   const { storage } = memoryStorage();

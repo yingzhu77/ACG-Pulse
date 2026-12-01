@@ -50,6 +50,8 @@ export type {
   StoriesResponse
 } from '../../../shared/api';
 
+import { storedValue } from '../lib/storedValue';
+
 export class ApiError extends Error {
   readonly status: number;
   constructor(message: string, status: number) {
@@ -60,7 +62,7 @@ export class ApiError extends Error {
 }
 
 const API_BASE = '/api';
-const TOKEN_KEY = 'game_pulse_admin_token';
+export const tokenStore = storedValue('game_pulse_admin_token');
 
 export class UnauthorizedError extends Error {
   constructor() {
@@ -80,7 +82,7 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
 
   if (!response.ok) {
     if (response.status === 401) {
-      localStorage.removeItem(TOKEN_KEY);
+      tokenStore.clear();
       throw new UnauthorizedError();
     }
     const error = await response.json().catch(() => ({ error: 'Request failed' }));
@@ -116,15 +118,9 @@ function withParams(endpoint: string, params?: Record<string, unknown>): string 
 }
 
 function authHeaders(): Record<string, string> {
-  const token = localStorage.getItem(TOKEN_KEY);
+  const token = tokenStore.get();
   return token ? { Authorization: `Bearer ${token}` } : {};
 }
-
-export const tokenStore = {
-  get: () => localStorage.getItem(TOKEN_KEY),
-  set: (token: string) => localStorage.setItem(TOKEN_KEY, token),
-  clear: () => localStorage.removeItem(TOKEN_KEY)
-};
 
 export const publicApi = {
   getItems: (filters?: ItemFilters) => request<Paginated<FeedItem>>(withParams('/public/items', filters)),

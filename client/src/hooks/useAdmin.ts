@@ -5,7 +5,7 @@ type ShowToast = (type: 'success' | 'error', message: string) => void;
 
 export function useAdmin(showToast: ShowToast, loadPublicData: () => Promise<void>) {
   const [adminOpen, setAdminOpen] = useState(false);
-  const [adminToken, setAdminToken] = useState(tokenStore.get());
+  const [adminToken, setAdminToken] = useState(tokenStore.get);
   const [password, setPassword] = useState('');
   const [adminSources, setAdminSources] = useState<Source[]>([]);
   const [analysisQueue, setAnalysisQueue] = useState<AnalysisQueueOverview | null>(null);

@@ -122,7 +122,7 @@ vi.mock('../ai/analysisQueue.js', async (importOriginal) => {
 });
 
 import { prisma } from '../../db.js';
-import { clearRetryTimerForTest, createAnalysisTaskIfAbsent, processAnalysisQueue } from '../ai/analysisQueue.js';
+import { clearRetryTimerForTest, createAnalysisTaskIfAbsent, processAnalysisQueue, retryAnalysisTask } from '../ai/analysisQueue.js';
 import { getStalenessInfo, recordCommunitySourceResults } from '../db/communityDb.js';
 import { runGamePulseCheck } from '../jobs/checker.js';
 import { buildFeedItemIdentityKey } from '../itemIdentity.js';
@@ -328,6 +328,26 @@ describe('real SQLite collection and analysis acceptance', () => {
     expect(await prisma.feedItem.count({ where: { sourceId: source.id } })).toBe(2);
   });
 
+  test('stale manual retries preserve already claimed and completed tasks', async () => {
+    const source = await createSource();
+    const item = await seedFeedItem({
+      sourceId: source.id, game: source.game, externalId: 'stale-retry', url: 'https://example.test/stale-retry',
+      title: '状态重试验收', content: '用于重试状态校验的隔离样本。', publishedAt: publishedAt()
+    });
+    const task = await prisma.analysisTask.create({
+      data: { feedItemId: item.id, status: 'running', dedupeKey: item.id, startedAt: new Date() }
+    });
+    await expect(retryAnalysisTask(task.id)).rejects.toThrow('no longer failed');
+    expect(await prisma.analysisTask.findUniqueOrThrow({ where: { id: task.id } })).toEqual(task);
+
+    const completed = await prisma.analysisTask.update({
+      where: { id: task.id }, data: { status: 'completed', dedupeKey: null, completedAt: new Date() }
+    });
+    await expect(retryAnalysisTask(task.id)).rejects.toThrow('no longer failed');
+    expect(await prisma.analysisTask.findUniqueOrThrow({ where: { id: task.id } })).toEqual(completed);
+    expect(mocks.providerInputs).toHaveLength(0);
+  });
+
   test('rolls back a new item when its analysis task cannot be written', async () => {
     const source = await createSource();
     const externalId = unique('external');
@@ -359,6 +379,25 @@ describe('real SQLite collection and analysis acceptance', () => {
     const refreshed = await prisma.source.findUniqueOrThrow({ where: { id: source.id } });
     expect(refreshed.healthStatus).toBe('failed');
     expect(refreshed.lastSuccessAt).toBeNull();
+  });
+
+  test('counts committed items when a later entry fails and resumes without counting duplicates', async () => {
+    const source = await createSource();
+    mocks.setAdapterItems(['first', 'second'].map(externalId => rawItem({
+      externalId, url: `https://example.test/${externalId}`, title: externalId,
+      content: '采集计数验收样本。', publishedAt: publishedAt()
+    })));
+    await prisma.$executeRawUnsafe(
+      `CREATE TRIGGER ${FAIL_TASK_TRIGGER} BEFORE INSERT ON "AnalysisTask"
+       WHEN (SELECT externalId FROM FeedItem WHERE id = NEW.feedItemId) = 'second'
+       BEGIN SELECT RAISE(ABORT, 'forced second entry failure'); END;`
+    );
+
+    expect(await runGamePulseCheck()).toMatchObject({ failedSources: 1, newItems: 1 });
+    expect(await prisma.feedItem.count({ where: { sourceId: source.id } })).toBe(1);
+    await prisma.$executeRawUnsafe(`DROP TRIGGER ${FAIL_TASK_TRIGGER}`);
+    expect(await runGamePulseCheck()).toMatchObject({ failedSources: 0, newItems: 1 });
+    expect(await prisma.feedItem.count({ where: { sourceId: source.id } })).toBe(2);
   });
 
   test('rolls back a body update when its analysis task cannot be written', async () => {

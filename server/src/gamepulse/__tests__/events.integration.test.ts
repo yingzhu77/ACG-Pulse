@@ -35,7 +35,7 @@ let secondSourceId: string;
 let server: ReturnType<ReturnType<typeof express>['listen']>;
 let base: string;
 
-async function add(input: { n: string; title: string; hour: number; url?: string; source?: string; body?: string; category?: string; itemKind?: string }) {
+async function add(input: { n: string; title: string; hour: number; url?: string; source?: string; body?: string; category?: string; itemKind?: string; visibility?: 'public' | 'muted' | 'hidden' }) {
   return prisma.feedItem.create({ data: {
     sourceId: input.source || sourceId,
     game,
@@ -50,7 +50,7 @@ async function add(input: { n: string; title: string; hour: number; url?: string
     createdAt: at(input.hour + 0.01),
     fetchedAt: at(input.hour + 0.01),
     analysis: { create: {
-      status: 'completed', category: input.category || 'version', importance: 'high', visibility: 'public',
+      status: 'completed', category: input.category || 'version', importance: 'high', visibility: input.visibility || 'public',
       summary: '区域开放前需要完成序章。', reason: '影响玩家前往新区域',
       dedupKeywords: '["官方","公告","版本","更新"]'
     } }
@@ -208,6 +208,33 @@ describe('persistent events and archive', () => {
     const rows = await Promise.all(notices.map(row => prisma.feedItem.findUniqueOrThrow({ where: { id: row.id } })));
     expect(rows.every(row => row.eventId === id)).toBe(true);
     expect(rows.map(row => row.eventProgress)).toEqual([true, false, true, true, false, true, true, true]);
+  });
+
+  it('applies the requested visibility when multiple categories are selected', async () => {
+    const source = await prisma.source.create({ data: { name: '多分类验收', game, type: 'rss' } });
+    const publicItem = await add({ n: 'visibility-open', title: '配乐专辑正式上线', hour: 135,
+      source: source.id, category: 'event' });
+    const mutedItem = await add({ n: 'visibility-muted', title: '海港版本前瞻发布', hour: 136,
+      source: source.id, category: 'version', visibility: 'muted' });
+    await add({ n: 'visibility-hidden', title: '沙漠活动彩蛋', hour: 137,
+      source: source.id, category: 'event', visibility: 'hidden' });
+    await add({ n: 'visibility-other', title: '角色演示短片', hour: 138,
+      source: source.id, category: 'pv' });
+    const params = new URLSearchParams({ sourceId: source.id });
+    params.append('category', 'event');
+    params.append('category', 'version');
+    for (const [visibility, ids] of [
+      ['', [publicItem.id]],
+      ['muted', [mutedItem.id]],
+      ['all', [publicItem.id, mutedItem.id]]
+    ] as const) {
+      if (visibility) params.set('visibility', visibility);
+      const response = await fetch(`${base}/stories?${params}`);
+      expect(response.status).toBe(200);
+      const { data } = await response.json();
+      const returnedIds = data.flatMap((story: { items: Array<{ id: string }> }) => story.items.map(item => item.id));
+      expect(returnedIds.sort()).toEqual([...ids].sort());
+    }
   });
 
   it('finds literal Chinese fragments alongside indexed tokens while keeping public visibility and pagination', async () => {

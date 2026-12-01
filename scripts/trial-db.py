@@ -241,12 +241,18 @@ def write_snapshot(source: Path, directory: Path, prefix: str) -> Path:
         sidecar.write_text(digest(stage) + '\n', encoding='ascii')
         os.chmod(sidecar, 0o600)
         flush_file(sidecar)
-        # Publish complete files only, never overwrite an existing snapshot.
-        os.link(stage, final)
+        # Readers discover *.db files. Publish the checksum before making the
+        # database visible, without replacing either half of an existing pair.
+        published_checksum = checksum_path(final)
         try:
-            os.link(sidecar, checksum_path(final))
+            os.link(sidecar, published_checksum)
         except FileExistsError as error:
             raise TrialDBError('校验文件名意外重复；未覆盖已有文件。') from error
+        try:
+            os.link(stage, final)
+        except OSError:
+            published_checksum.unlink()
+            raise
     return final
 
 

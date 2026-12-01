@@ -209,19 +209,18 @@ export async function getAnalysisQueueOverview() {
 
 export async function retryAnalysisTask(taskId: string, io?: Server): Promise<void> {
   currentIo = io || currentIo;
-  await resetTaskForRetry(taskId);
+  const task = await prisma.analysisTask.findUnique({
+    where: { id: taskId },
+    select: { id: true, feedItemId: true }
+  });
+  if (!task) throw new Error('Analysis task not found');
+  if (await resetFailedTask(task) === 0) throw new Error('Analysis task is no longer failed');
   wakeAnalysisQueue(currentIo);
 }
 
-async function resetTaskForRetry(taskId: string): Promise<void> {
-  const task = await prisma.analysisTask.findUnique({
-    where: { id: taskId },
-    select: { feedItemId: true }
-  });
-  if (!task) throw new Error('Analysis task not found');
-
-  await prisma.analysisTask.update({
-    where: { id: taskId },
+async function resetFailedTask(task: { id: string; feedItemId: string }): Promise<number> {
+  const result = await prisma.analysisTask.updateMany({
+    where: { id: task.id, status: 'failed' },
     data: {
       dedupeKey: task.feedItemId,
       status: 'pending',
@@ -233,20 +232,20 @@ async function resetTaskForRetry(taskId: string): Promise<void> {
       durationMs: null
     }
   });
+  return result.count;
 }
 
 export async function retryFailedAnalysisTasks(io?: Server): Promise<number> {
   currentIo = io || currentIo;
   const failedTasks = await prisma.analysisTask.findMany({
     where: { status: 'failed' },
-    select: { id: true }
+    select: { id: true, feedItemId: true }
   });
 
   let retried = 0;
   for (const task of failedTasks) {
     try {
-      await resetTaskForRetry(task.id);
-      retried++;
+      retried += await resetFailedTask(task);
     } catch (error) {
       if (!isPrismaUniqueConflict(error)) throw error;
     }

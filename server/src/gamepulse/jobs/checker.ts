@@ -97,6 +97,7 @@ async function checkSource(
   source: Awaited<ReturnType<typeof prisma.source.findMany>>[number],
   io?: Server
 ): Promise<SourceCheckResult> {
+  let sourceNewCount = 0;
   try {
     const adapter = getAdapter(source);
     const rawItems = await withTimeout(
@@ -104,7 +105,6 @@ async function checkSource(
       getSourceCheckTimeoutMs(),
       `Source check timeout after ${getSourceCheckTimeoutMs()}ms`
     );
-    let sourceNewCount = 0;
     // The first non-empty successful harvest establishes the baseline for this source.
     const isSourceBackfill = !source.firstIngestAt;
 
@@ -281,7 +281,7 @@ async function checkSource(
       error: message
     });
     console.error(`[GamePulse] source failed: ${source.name}`, error);
-    return { newItems: 0, failed: true };
+    return { newItems: sourceNewCount, failed: true };
   }
 }
 

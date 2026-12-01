@@ -199,7 +199,6 @@ router.get('/stories', async (req, res) => {
     const pageNum = page;
     const limitNum = limit;
     const gameArr = toArray(game);
-    const categoryArr = toArray(category);
     const importanceArr = toArray(importance);
     const sourceUidArr = toArray(sourceUid);
     const group = followGroup ? String(followGroup) : '';
@@ -230,12 +229,7 @@ router.get('/stories', async (req, res) => {
       appendAnd(where, { source: { is: { uid: { in: sourceUidArr } } } });
     }
 
-    // Category filter with group awareness
-    const catFilter = categoryArr.length === 1 ? categoryArr[0] : undefined;
-    applyAnalysisFilters(where, { category: catFilter, importance: undefined, visibility });
-    if (categoryArr.length > 1) {
-      appendAnd(where, { analysis: { is: { category: { in: categoryArr }, visibility: 'public' } } });
-    }
+    applyAnalysisFilters(where, { category, visibility });
     applyLowValueNoticeFilter(where, visibility);
 
     await syncEvents();
