@@ -97,19 +97,14 @@ export function GameFilterPanel(props: GameFilterPanelProps) {
                     setGamesOpen(false);
                   }}
                 >
-                  <img
-                    src={source.avatar || `https://pics.bilibili.com/crop/50_50_80/webp/${source.uid}.jpg`}
-                    alt={source.name}
-                    onError={e => {
-                      const img = e.target as HTMLImageElement;
-                      img.style.display = 'none';
-                      const fallback = img.nextElementSibling as HTMLElement;
-                      if (fallback) fallback.style.display = 'flex';
-                    }}
-                    referrerPolicy="no-referrer"
-                  />
-                  <span className="avatar-fallback" style={{ display: 'none', width: 28, height: 28, borderRadius: '50%', background: 'rgba(255,255,255,0.1)', alignItems: 'center', justifyContent: 'center', fontSize: '0.7rem', color: 'rgba(255,255,255,0.6)', flexShrink: 0 }}>
+                  <span className="follow-avatar" aria-hidden="true">
                     {source.name.slice(0, 1)}
+                    {source.avatar && (
+                      <img key={source.avatar} src={source.avatar} alt="" width="26" height="26"
+                        loading="lazy" referrerPolicy="no-referrer"
+                        onLoad={e => e.currentTarget.classList.add('loaded')}
+                        onError={e => e.currentTarget.classList.remove('loaded')} />
+                    )}
                   </span>
                   <span>{source.name}</span>
                 </button>

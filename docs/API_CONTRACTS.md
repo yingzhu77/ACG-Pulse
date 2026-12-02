@@ -57,6 +57,10 @@
 
 管理端可对有误的关联调用 `POST /api/admin/items/:id/split-event`，重复请求不再生成新事件。已出刊的历史内容不自动改写，必要时用下述更正或撤回接口修正。
 
+### `GET /api/public/stories/:id/thumbnail`
+
+按当前公开事件详情取封面。接口仅接收事件 ID，对已识别的米游社上传图片和 B 站视频封面返回固定宽度 320px 的静态 WebP。成功响应带 ETag 和 `Cache-Control: private, no-cache`。每次请求重新确认事件可见性和当前封面，再根据 ETag 决定是否返回 304。事件下架、无公开条目、无封面或图片地址不受支持时返回 404。上游不可用、离线时缺少缓存或队列已满时返回 503。失败响应使用 `Cache-Control: no-store`。
+
 ### `GET /api/public/items`
 
 用途：公开 FeedItem 列表，主要用于兼容和管理侧查询。

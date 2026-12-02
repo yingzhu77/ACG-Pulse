@@ -194,6 +194,7 @@ function App() {
                 navigate={navigate} refresh={readingRefresh} />
             ) : view === 'feed' ? (
               <FeedPanel
+                error={publicData.feedError}
                 stories={publicData.stories}
                 loading={publicData.loading}
                 filters={publicData.filters}

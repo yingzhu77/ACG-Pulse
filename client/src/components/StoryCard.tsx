@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Bookmark, Clock3, ExternalLink, Zap } from 'lucide-react';
 import type { Story } from '../services/api';
 import { cn } from '../lib/utils';
+import { coverThumbnail } from '../lib/coverThumbnail';
 import { eventPath, followInApp, originalUrl } from '../lib/readingNavigation';
 import { sourceNames } from '../constants';
 import { categoriesLabel, importanceLabel, formatDateTime } from '../utils/format';
@@ -17,8 +18,39 @@ interface StoryCardProps {
   navigate: (path: string) => void;
 }
 
+function StoryCover({ url, storyId, sourceType, first }: { url: string; storyId: string; sourceType: string; first: boolean }) {
+  const thumbnail = coverThumbnail(url);
+  const [src, setSrc] = useState(() =>
+    thumbnail === url ? url : `/api/public/stories/${encodeURIComponent(storyId)}/thumbnail`
+  );
+  const [loaded, setLoaded] = useState(false);
+  if (!src) return <div className="story-cover"><SourceGlyph type={sourceType} /></div>;
+
+  return (
+    <div className={cn('story-cover', !loaded && 'cover-loading')}>
+      <img
+        key={src}
+        src={src}
+        alt=""
+        width={86}
+        height={86}
+        loading={first ? 'eager' : 'lazy'}
+        fetchPriority={first ? 'high' : 'auto'}
+        decoding="async"
+        referrerPolicy="no-referrer"
+        onLoad={() => setLoaded(true)}
+        onError={() => {
+          setLoaded(false);
+          if (src === url) setSrc('');
+          else if (src === thumbnail) setSrc(url);
+          else setSrc(thumbnail);
+        }}
+      />
+    </div>
+  );
+}
+
 export function StoryCard({ story, index, isFavorite, onToggleFavorite, navigate }: StoryCardProps) {
-  const [imageFailed, setImageFailed] = useState(false);
   const primary = story.items[0];
   const coverUrl = story.coverUrl || primary?.coverUrl;
   const source = story.sources[0];
@@ -28,19 +60,9 @@ export function StoryCard({ story, index, isFavorite, onToggleFavorite, navigate
 
   return (
     <article className={cn('story-card', `importance-${story.importance}`)} style={{ '--item-index': index } as React.CSSProperties}>
-      <div className="story-cover">
-        {coverUrl && !imageFailed ? (
-          <img
-            src={coverUrl}
-            alt=""
-            loading="lazy"
-            referrerPolicy="no-referrer"
-            onError={() => setImageFailed(true)}
-          />
-        ) : (
-          <SourceGlyph type={sourceType} />
-        )}
-      </div>
+      {coverUrl
+        ? <StoryCover key={coverUrl} url={coverUrl} storyId={story.id} sourceType={sourceType} first={index === 0} />
+        : <div className="story-cover"><SourceGlyph type={sourceType} /></div>}
 
       <div className="story-body">
         <div className="story-meta-line">

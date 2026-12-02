@@ -17,6 +17,18 @@ const { distinctImpact } = await loadSource('readingCopy');
 const { createEventReadState } = await loadSource('eventReadState');
 const { createFavoriteStore, LEGACY_FAVORITES_KEY } = await loadSource('favoriteStore');
 const { storedValue } = await loadSource('storedValue');
+const { coverThumbnail } = await loadSource('coverThumbnail');
+
+test('request small card images from supported CDNs without altering other image URLs', () => {
+  const mihoyo = 'https://upload-bbs.miyoushe.com/upload/2026/12/02/123/' + 'a'.repeat(32) + '_123.png';
+  const bilibili = 'https://i2.hdslb.com/bfs/archive/' + 'a'.repeat(40) + '.jpg';
+  assert.equal(coverThumbnail(mihoyo), mihoyo + '?x-oss-process=image/resize,w_320/format,webp');
+  assert.equal(coverThumbnail(bilibili), bilibili + '@320w.webp');
+  for (const url of [mihoyo + '?signature=sample', bilibili + '@160w.webp', mihoyo.replace('.png', '.gif'),
+    mihoyo.replace('miyoushe.com', 'miyoushe.com.example'), '/local-cover.jpg', 'https://other.example/a.jpg']) {
+    assert.equal(coverThumbnail(url), url);
+  }
+});
 
 function memoryStorage() {
   const values = new Map();

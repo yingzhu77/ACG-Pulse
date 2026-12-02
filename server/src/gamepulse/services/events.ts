@@ -480,6 +480,11 @@ export async function publicEventDetails(ids: string[]): Promise<Map<string, Eve
 
 export async function eventProjection(requestedId: string): Promise<EventDetail | null> {
   await syncEvents();
+  return readPublicEvent(requestedId);
+}
+
+/** Read an already assigned event without triggering backfill or alias creation. */
+export async function readPublicEvent(requestedId: string): Promise<EventDetail | null> {
   let id: string | null = requestedId;
   const historical = id.startsWith('story_');
   if (historical || !(await prisma.feedItem.findFirst({ where: { eventId: id }, select: { id: true } }))) {

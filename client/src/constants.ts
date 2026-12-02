@@ -36,19 +36,18 @@ export function isTheme(value: string | null): value is Theme {
 }
 
 export const sourceIconUrls: Record<string, string> = {
-  bilibili_video: 'https://www.bilibili.com/favicon.ico',
-  rsshub: 'https://www.miyoushe.com/favicon.ico'
+  bilibili_video: '/icons/bilibili.webp',
+  rsshub: '/icons/miyoushe.webp'
 };
 
 export const gameIconUrls: Record<string, string> = {
-  原神: 'https://ys.mihoyo.com/favicon.ico',
-  崩坏3: 'https://www.bh3.com/favicon.ico',
-  '崩坏：星穹铁道': 'https://sr.mihoyo.com/favicon.ico',
-  绝区零: 'https://zzz.mihoyo.com/favicon.ico',
-  鸣潮: 'https://mc.kurogames.com/favicon.ico',
-  明日方舟: 'https://ak.hypergryph.com/favicon.ico',
-  '明日方舟：终末地': 'https://hypergryph.com/favicon.ico',
-  异环: 'https://yh.wanmei.com/favicon.ico'
+  原神: '/icons/genshin.webp',
+  崩坏3: '/icons/honkai-impact.webp',
+  '崩坏：星穹铁道': '/icons/star-rail.webp',
+  绝区零: '/icons/zenless.webp',
+  鸣潮: '/icons/wuthering-waves.webp',
+  明日方舟: '/icons/arknights.webp',
+  异环: '/icons/nte.webp'
 };
 
 // ===== Community Hot Topics =====

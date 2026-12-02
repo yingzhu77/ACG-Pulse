@@ -18,6 +18,7 @@ const TAG_LABELS: Record<HotTag, string> = {
 export interface FeedPanelProps {
   stories: Story[];
   loading: boolean;
+  error?: string;
   filters: { importance: string; q: string };
   setFilters: React.Dispatch<React.SetStateAction<{ importance: string; q: string }>>;
   onRefresh: () => void;
@@ -80,15 +81,22 @@ export function FeedPanel(props: FeedPanelProps) {
     );
   }
 
-  // Normal feed mode
+  const keyword = props.filters.q.trim();
+  let status = keyword
+    ? `“${keyword}”找到 ${props.pagination.total} 条动态`
+    : `共 ${props.pagination.total} 条聚合情报`;
+  if (props.loading) {
+    status = displayStories.length ? '正在更新动态…' : keyword ? '正在搜索…' : '正在加载动态…';
+  } else if (props.error) {
+    status = displayStories.length ? '更新失败，显示上次加载的动态。' : '暂时无法加载动态。';
+  }
+
   return (
     <section className="feed-panel glass-panel">
       <div className="feed-toolbar">
         <div>
           <h1>全部动态</h1>
-          <p role="status">{props.filters.q.trim()
-            ? props.loading ? '正在搜索…' : `“${props.filters.q.trim()}”找到 ${props.pagination.total} 条动态`
-            : `共 ${props.pagination.total} 条聚合情报`}</p>
+          <p role="status">{status}</p>
         </div>
         <div className="feed-controls">
           <div className="search-field">
@@ -114,9 +122,15 @@ export function FeedPanel(props: FeedPanelProps) {
         </div>
       </div>
 
-      {displayStories.length === 0 && (
+      {props.error && (
+        <div className="reading-notice">
+          <span>{props.error}</span>{' '}
+          <button type="button" className="reading-link" onClick={props.onRefresh}>重试</button>
+        </div>
+      )}
+      {!props.error && displayStories.length === 0 && (
         props.loading ? (
-          <div className="skeleton-list">
+          <div className="skeleton-list" aria-hidden="true">
             {Array.from({ length: 5 }, (_, i) => (
               <div key={i} className="skeleton-card">
                 <div className="skeleton-cover" />

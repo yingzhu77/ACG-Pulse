@@ -1,7 +1,7 @@
 /* Each theme has its own illustration, a quiet reading surface and a solid menu surface. */
 :root {
   --page-bg: #dbeaff;
-  --scene: url('/game-pulse/bg-light.png');
+  --scene: url('../assets/scene-light.webp');
   --scene-wash: linear-gradient(105deg, rgb(242 247 255 / .68) 5%, rgb(242 247 255 / .53) 53%, rgb(242 247 255 / .16));
   --nav-bg: rgb(246 249 255 / .89);
   --panel-bg: rgb(255 255 255 / .9);
@@ -26,7 +26,7 @@
 
 :root[data-theme="dark"] {
   --page-bg: #071427;
-  --scene: url('/game-pulse/bg-dark.png');
+  --scene: url('../assets/scene-dark.webp');
   --scene-wash: linear-gradient(105deg, rgb(7 16 37 / .51), rgb(7 16 37 / .31) 53%, rgb(7 16 37 / .1));
   --nav-bg: rgb(14 26 49 / .89);
   --panel-bg: rgb(16 30 53 / .88);
@@ -49,7 +49,7 @@
 
 :root[data-theme="tomato"] {
   --page-bg: #170910;
-  --scene: url('/game-pulse/bg-tomato.png');
+  --scene: url('../assets/scene-tomato.webp');
   --scene-wash: linear-gradient(105deg, rgb(24 7 19 / .62), rgb(24 7 19 / .40) 53%, rgb(24 7 19 / .12));
   --nav-bg: rgb(40 15 31 / .90);
   --panel-bg: rgb(44 18 34 / .88);
@@ -328,11 +328,28 @@ body, .game-pulse-shell {
   color: var(--text-strong);
 }
 
-.follow-avatar-btn img {
+.follow-avatar {
+  position: relative;
+  display: grid;
+  place-items: center;
+  flex: none;
   width: 26px;
   height: 26px;
   border-radius: 50%;
+  background: var(--panel-hover);
+  color: var(--text-soft);
+}
+
+.follow-avatar img {
+  position: absolute;
+  inset: 0;
+  background: var(--panel-hover);
   object-fit: cover;
+  opacity: 0;
+}
+
+.follow-avatar img.loaded {
+  opacity: 1;
 }
 
 .follow-avatar-btn span {

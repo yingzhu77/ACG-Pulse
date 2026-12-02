@@ -3,6 +3,7 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import express from 'express';
+import axios from 'axios';
 import { afterAll, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest';
 
 vi.mock('../../db.js', async () => {
@@ -17,6 +18,7 @@ vi.mock('../../db.js', async () => {
 import { prisma } from '../../db.js';
 import { eventProjection } from '../services/events.js';
 import reportsRouter, { adminReportsRouter } from '../routes/reports.js';
+import storiesRouter from '../routes/stories.js';
 import { createAdminToken, requireAdmin } from '../auth.js';
 import { editionRange, publishDailyEdition, readDailyEdition, readFeatured, shanghaiDate } from '../reports/editorial.js';
 
@@ -73,6 +75,7 @@ describe('editorial reading cycle with isolated SQLite migrations', () => {
     const app = express();
     app.use(express.json());
     app.use('/reports', reportsRouter);
+    app.use(storiesRouter);
     app.use('/admin/reports', requireAdmin, adminReportsRouter);
     server = createServer(app);
     await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -92,6 +95,42 @@ describe('editorial reading cycle with isolated SQLite migrations', () => {
     await prisma.source.deleteMany();
     await prisma.event.deleteMany();
     await prisma.setting.deleteMany();
+  });
+
+  test('thumbnail revalidation follows the current public cover, with no backfill on image requests', async () => {
+    await source('primary');
+    await item({ id: 'covered', title: '新版本预告', discovered: '2026-11-19T15:00:00Z' });
+    const event = await prisma.event.create({ data: { id: 'evt_7df61772-7608-4839-b9bc-09014fc54ac2', game: GAME } });
+    const original = 'https://i0.hdslb.com/bfs/archive/' + 'a'.repeat(40) + '.jpg';
+    await prisma.feedItem.update({ where: { id: 'covered' }, data: { coverUrl: original, eventId: event.id } });
+    await item({ id: 'unassigned', title: '其他新闻', discovered: '2026-11-19T15:05:00Z' });
+    const url = base + '/stories/' + event.id + '/thumbnail';
+    const webp = Buffer.from('UklGRiQAAABXRUJQVlA4TBgAAAAvP8EsAAdQzeKVt/8BAEX6/58i+p/6/wM=', 'base64');
+    const upstream = vi.spyOn(axios, 'get').mockResolvedValue({ data: webp, status: 200, headers: { 'content-type': 'image/webp' } });
+    try {
+      const first = await fetch(url);
+      expect(first.status).toBe(200);
+      expect(first.headers.get('content-type')).toBe('image/webp');
+      expect(first.headers.get('cache-control')).toBe('private, no-cache');
+      expect(Buffer.from(await first.arrayBuffer())).toEqual(webp);
+      const etag = first.headers.get('etag');
+      expect(etag).toBeTruthy();
+      const headers = { 'If-None-Match': etag!, 'Cache-Control': 'max-age=0' };
+      expect((await fetch(url, { headers })).status).toBe(304);
+
+      await prisma.feedItem.update({ where: { id: 'covered' }, data: { hidden: true } });
+      const hidden = await fetch(url, { headers });
+      expect(hidden.status).toBe(404);
+      expect(hidden.headers.get('cache-control')).toBe('no-store');
+      await prisma.feedItem.update({ where: { id: 'covered' }, data: { hidden: false, analysis: { update: { visibility: 'muted' } } } });
+      expect((await fetch(url, { headers })).status).toBe(404);
+      await prisma.feedItem.update({ where: { id: 'covered' }, data: { coverUrl: 'https://example.test/photo.png', analysis: { update: { visibility: 'public' } } } });
+      expect((await fetch(url + '?url=' + encodeURIComponent(original), { headers })).status).toBe(404);
+      expect((await prisma.feedItem.findUniqueOrThrow({ where: { id: 'unassigned' } })).eventId).toBeNull();
+      expect(upstream).toHaveBeenCalledTimes(1);
+    } finally {
+      upstream.mockRestore();
+    }
   });
 
   test('applies Shanghai midnight, leaves old backfill/unknown/future articles out and carries late evidence forward', async () => {

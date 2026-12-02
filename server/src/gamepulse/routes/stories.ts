@@ -1,7 +1,8 @@
 import { Router } from 'express';
 import { prisma } from '../../db.js';
 import { toPublicFeedItem } from '../storyAggregation.js';
-import { attachLegacyEventIds, eventProjection, listEventMembers, syncEvents } from '../services/events.js';
+import { attachLegacyEventIds, eventProjection, listEventMembers, readPublicEvent, syncEvents } from '../services/events.js';
+import { readCoverThumbnail } from '../services/coverThumbnail.js';
 import { normalizeImportance } from '../storyAggregation.js';
 import { computeStoryFacetsFromStories, emptyStoryFacets } from '../storyFacets.js';
 import type { PrismaWhereClause } from '../types.js';
@@ -272,9 +273,20 @@ router.get('/stories', async (req, res) => {
   }
 });
 
+const publicEventId = /^evt_[\da-f-]{36}$|^story_[\da-f]{16}$/i;
+
+router.get('/stories/:id/thumbnail', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  if (!publicEventId.test(req.params.id)) return res.sendStatus(404);
+  const event = await readPublicEvent(req.params.id);
+  const image = await readCoverThumbnail(event?.coverUrl || event?.items[0]?.coverUrl);
+  if (image.status !== 200) return res.sendStatus(image.status);
+  res.type('image/webp').set({ 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'private, no-cache' }).send(image.bytes);
+});
+
 router.get('/stories/:id', async (req, res) => {
   const id = req.params.id;
-  if (!/^evt_[\da-f-]{36}$|^story_[\da-f]{16}$/i.test(id)) {
+  if (!publicEventId.test(id)) {
     res.status(404).json({ error: '事件不存在或已下架' });
     return;
   }
