@@ -4,6 +4,7 @@ import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import express from 'express';
 import axios from 'axios';
+import { ensureFTS5 } from '../search.js';
 import { afterAll, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest';
 
 vi.mock('../../db.js', async () => {
@@ -17,6 +18,7 @@ vi.mock('../../db.js', async () => {
 
 import { prisma } from '../../db.js';
 import { eventProjection } from '../services/events.js';
+import { getPublicStats, invalidatePublicStatsCache } from '../services/statsService.js';
 import reportsRouter, { adminReportsRouter } from '../routes/reports.js';
 import storiesRouter from '../routes/stories.js';
 import { createAdminToken, requireAdmin } from '../auth.js';
@@ -95,6 +97,26 @@ describe('editorial reading cycle with isolated SQLite migrations', () => {
     await prisma.source.deleteMany();
     await prisma.event.deleteMany();
     await prisma.setting.deleteMany();
+  });
+
+  test('analysis coverage only counts completed entries in the visible feed', async () => {
+    await source('primary');
+    for (const [id, status] of [['done', 'completed'], ['queued', 'pending'], ['failed', 'failed'], ['hidden', 'completed']]) {
+      await item({ id, status, title: id, discovered: '2026-11-19T15:00:00Z' });
+    }
+    await prisma.feedItem.update({ where: { id: 'hidden' }, data: { hidden: true } });
+    invalidatePublicStatsCache();
+    expect(await getPublicStats()).toMatchObject({ total: 3, analyzedCount: 1 });
+  });
+
+  test('an unsupported full-text expression still finds its literal title in the public feed', async () => {
+    await source('primary');
+    await item({ id: 'literal-search', title: 'Edition OR', discovered: '2026-11-19T15:00:00Z' });
+    await ensureFTS5();
+    const response = await fetch(`${base}/stories?q=Edition%20OR`);
+    expect(response.status).toBe(200);
+    const result = await response.json();
+    expect(result.data.map((story: { canonicalTitle: string }) => story.canonicalTitle)).toEqual(['Edition OR']);
   });
 
   test('thumbnail revalidation follows the current public cover, with no backfill on image requests', async () => {

@@ -4,7 +4,7 @@ import { Flame, Gauge } from 'lucide-react';
 import type { PublicStats, Source, Story } from '../services/api';
 import { sourceNames } from '../constants';
 import { importanceLabel, formatClock } from '../utils/format';
-import { estimateDedupRate } from '../utils/stats';
+import { pageMergePercentage } from '../utils/stats';
 import { SourceIcon } from './SourceIcon';
 import { SummaryMetric } from './SummaryMetric';
 import { Tag } from './Tag';
@@ -32,7 +32,7 @@ export interface SummaryColumnProps {
   sources: Source[];
   health: { healthy: number; degraded: number; failed: number; unknown: number };
   stories: Story[];
-  hotStories: Story[];
+  hotStories?: Story[];
   navigate: (path: string) => void;
 }
 
@@ -40,7 +40,7 @@ export function SummaryColumn(props: SummaryColumnProps) {
   // 今日热门：游戏资讯来源组中的最新 10 条；选中游戏时只看该游戏。
   const hotStories = useMemo(() => {
     const todayKey = dateKeyInTz(new Date().toISOString());
-    return [...props.hotStories]
+    return (props.hotStories ?? [])
       .filter(story => dateKeyInTz(story.publishedAt || story.createdAt) === todayKey)
       .sort((a, b) => {
         const bTime = new Date(b.publishedAt || b.createdAt).getTime();
@@ -63,10 +63,10 @@ export function SummaryColumn(props: SummaryColumnProps) {
         <div className="metric-grid">
           <SummaryMetric label="情报总数" value={props.stats?.total || 0} note="公开主流" tone="blue" />
           <SummaryMetric label="高重要情报" value={props.stats?.high || 0} note="high" tone="pink" />
-          <SummaryMetric label="今日热门" value={hotStories.length} note="游戏资讯" tone="cyan" />
+          <SummaryMetric label="今日热门" value={props.hotStories ? hotStories.length : '—'} note="游戏资讯" tone="cyan" />
           <SummaryMetric label="活跃来源" value={props.sources.length} note={activeSourceNote} tone="amber" />
-          <SummaryMetric label="AI 处理条数" value={props.stats?.total || 0} note="含规则兜底" tone="violet" />
-          <SummaryMetric label="去重率" value={estimateDedupRate(props.stories)} suffix="%" note="多源合并" tone="green" />
+          <SummaryMetric label="已分析情报" value={props.stats?.analyzedCount ?? '—'} note="含规则兜底" tone="violet" />
+          <SummaryMetric label="本页合并比例" value={pageMergePercentage(props.stories)} suffix="%" note="合并减少的条数 ÷ 本页原文数" tone="green" />
         </div>
       </section>
 

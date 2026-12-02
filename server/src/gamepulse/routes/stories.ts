@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { prisma } from '../../db.js';
 import { toPublicFeedItem } from '../storyAggregation.js';
-import { attachLegacyEventIds, eventProjection, listEventMembers, readPublicEvent, syncEvents } from '../services/events.js';
+import { attachLegacyEventIds, eventItemInclude, eventProjection, listEventMembers, readPublicEvent, syncEvents } from '../services/events.js';
 import { readCoverThumbnail } from '../services/coverThumbnail.js';
 import { normalizeImportance } from '../storyAggregation.js';
 import { computeStoryFacetsFromStories, emptyStoryFacets } from '../storyFacets.js';
@@ -44,9 +44,9 @@ async function applyPublicSearch(where: PrismaWhereClause, query?: string) {
     where.id = { in: rows.map(row => row.id) };
     return;
   }
-  const indexed = await isFTS5Ready();
-  const ids = indexed ? (await searchFeedItems(term, { limit: FTS_RECALL_LIMIT })).feedItemIds : [];
-  if (indexed && /^[a-z0-9\s]+$/i.test(term)) {
+  const indexed = await isFTS5Ready() ? await searchFeedItems(term, { limit: FTS_RECALL_LIMIT }) : null;
+  const ids = indexed?.feedItemIds ?? [];
+  if (indexed && !indexed.indexUnavailable && /^[a-z0-9\s]+$/i.test(term)) {
     where.id = { in: ids };
     return;
   }
@@ -60,21 +60,6 @@ async function applyPublicSearch(where: PrismaWhereClause, query?: string) {
   appendAnd(where, { OR: matches });
 }
 
-const storyCandidateInclude = {
-  source: {
-    select: {
-      id: true,
-      name: true,
-      type: true,
-      game: true,
-      isOfficial: true,
-      followed: true,
-      healthStatus: true
-    }
-  },
-  analysis: true
-} as const;
-
 async function fetchStoryCandidateItems(where: PrismaWhereClause, maxItems: number): Promise<Array<FeedItemWithRelations & { eventId: string | null; eventProgress: boolean }>> {
   const items: Array<FeedItemWithRelations & { eventId: string | null; eventProgress: boolean }> = [];
   let cursor: { id: string } | undefined;
@@ -86,7 +71,7 @@ async function fetchStoryCandidateItems(where: PrismaWhereClause, maxItems: numb
       orderBy: [{ publishedAt: 'desc' }, { createdAt: 'desc' }, { id: 'desc' }],
       ...(cursor ? { cursor, skip: 1 } : {}),
       take,
-      include: storyCandidateInclude
+      include: eventItemInclude
     });
 
     items.push(...batch);

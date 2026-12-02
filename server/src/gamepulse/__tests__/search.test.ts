@@ -24,7 +24,7 @@ const mockPrisma = vi.mocked(prisma);
  * 2. triggerExists('FeedItem_ai')
  * 3. triggerExists('FeedItem_ad')
  * 4. triggerExists('FeedItem_au')
- * 5. COUNT(*) query
+ * 5. legacy trigger check; then look for a single indexed row
  */
 function mockIsFTS5ReadySequence(tableExists: boolean, triggersAllExist = true, count = 100) {
   if (!tableExists) {
@@ -42,7 +42,7 @@ function mockIsFTS5ReadySequence(tableExists: boolean, triggersAllExist = true, 
     mockPrisma.$queryRawUnsafe.mockResolvedValueOnce([]); // FeedItem_ad missing
     mockPrisma.$queryRawUnsafe.mockResolvedValueOnce([{ name: 'FeedItem_au' }]);
   }
-  mockPrisma.$queryRawUnsafe.mockResolvedValueOnce([{ cnt: count }]); // count
+  mockPrisma.$queryRawUnsafe.mockResolvedValueOnce(count ? [{ present: 1 }] : []);
 }
 
 describe('FTS5 Search', () => {

@@ -171,6 +171,7 @@ export interface Story {
 
 export interface PublicStats {
   total: number;
+  analyzedCount: number;
   today: number;
   high: number;
   byGame: Record<string, number>;

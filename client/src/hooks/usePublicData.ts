@@ -12,9 +12,18 @@ type FeedState = { query: ItemFilters; data?: StoriesResponse; pending: boolean;
 
 type ShowToast = (type: 'success' | 'error', message: string) => void;
 
-export function usePublicData(showToast: ShowToast, loadDashboard: boolean) {
+interface PublicDataNeeds {
+  feed: boolean;
+  sources: boolean;
+  stats: boolean;
+  filterFacets: boolean;
+  summary: boolean;
+}
+
+export function usePublicData(showToast: ShowToast, needs: PublicDataNeeds) {
+  const { feed: needsFeed, sources: needsSources, stats: needsStats, filterFacets, summary: needsSummary } = needs;
   const [feed, setFeed] = useState<FeedState | null>(null);
-  const [summaryStories, setSummaryStories] = useState<Story[]>([]);
+  const [summary, setSummary] = useState<{ filter: string[]; stories?: Story[]; error?: string } | null>(null);
   const [loadedSources, setSources] = useState<Source[] | null>(null);
   const sources = loadedSources ?? EMPTY_SOURCES;
   const [stats, setStats] = useState<PublicStats | null>(null);
@@ -28,6 +37,7 @@ export function usePublicData(showToast: ShowToast, loadDashboard: boolean) {
   const [autoRefresh, setAutoRefresh] = useState(true);
   const activeFeed = useRef<AbortController | null>(null);
   const activeOverview = useRef<AbortController | null>(null);
+  const activeSummary = useRef<AbortController | null>(null);
 
   // Ref to track whether the next load should scroll to top after data arrives
   const scrollToTopRef = useRef(false);
@@ -86,7 +96,7 @@ export function usePublicData(showToast: ShowToast, loadDashboard: boolean) {
   const unfiltered = !sourceFilter.length && !categoryGroup && !category && !filters.importance && !filters.q;
 
   const loadFeed = useCallback(async () => {
-    if (!loadDashboard) return;
+    if (!needsFeed) return;
     activeFeed.current?.abort();
     const controller = new AbortController();
     activeFeed.current = controller;
@@ -109,38 +119,52 @@ export function usePublicData(showToast: ShowToast, loadDashboard: boolean) {
       const message = error instanceof Error ? error.message : '请求失败';
       setFeed(last => ({ query, pending: false, error: message, data: last?.query === query ? last.data : undefined }));
     }
-  }, [query, unfiltered, loadDashboard]);
+  }, [query, unfiltered, needsFeed]);
 
   const loadOverview = useCallback(async () => {
+    if (!needsSources && !needsStats && !filterFacets) return;
     activeOverview.current?.abort();
     const controller = new AbortController();
     activeOverview.current = controller;
     const { signal } = controller;
     setSourcesLoading(true);
-    const sourcesRequest = publicApi.getSources(signal).then(data => {
-      if (!signal.aborted) setSources(data);
-    }).catch(() => {
-      // Keep the last known works selectable after a transient error.
-    }).finally(() => { if (!signal.aborted) setSourcesLoading(false); });
-    if (!loadDashboard) {
-      await sourcesRequest;
-      return;
-    }
-    const games = sourceFilter.filter(s => !/^\d+$/.test(s));
-    const summaryRequest = publicApi.getStories({
-      limit: 60, page: 1, followGroup: 'game', includeFacets: false, game: games
-    }, signal).then(data => { if (!signal.aborted) setSummaryStories(data.data); });
-    const statsRequest = publicApi.getStats(signal).then(data => { if (!signal.aborted) setStats(data); });
     try {
-      await Promise.all([sourcesRequest, summaryRequest, statsRequest]);
+      await Promise.all([
+        needsSources && publicApi.getSources(signal).then(data => { if (!signal.aborted) setSources(data); }),
+        needsStats && publicApi.getStats(signal).then(data => { if (!signal.aborted) setStats(data); }),
+        filterFacets && publicApi.getStories({ limit: 1, page: 1 }, signal).then(data => {
+          if (!signal.aborted) setAllFacets(data.facets);
+        }),
+      ]);
     } catch {
-      if (!signal.aborted) showToast('error', '部分运行概览暂时无法更新');
+      if (!signal.aborted) showToast('error', '部分来源或统计数据暂时无法更新');
+    } finally {
+      if (!signal.aborted) setSourcesLoading(false);
     }
-  }, [sourceFilter, loadDashboard, showToast]);
+  }, [needsSources, needsStats, filterFacets, showToast]);
+
+  const loadSummary = useCallback(async () => {
+    if (!needsSummary) return;
+    activeSummary.current?.abort();
+    const controller = new AbortController();
+    activeSummary.current = controller;
+    const { signal } = controller;
+    setSummary(last => ({ filter: sourceFilter, stories: last?.filter === sourceFilter ? last.stories : undefined }));
+    try {
+      const game = sourceFilter.filter(value => !/^\d+$/.test(value));
+      const data = await publicApi.getStories({ limit: 60, page: 1, followGroup: 'game', includeFacets: false, game }, signal);
+      if (!signal.aborted) setSummary({ filter: sourceFilter, stories: data.data });
+    } catch (error) {
+      if (!signal.aborted) setSummary(last => ({
+        filter: sourceFilter, stories: last?.filter === sourceFilter ? last.stories : undefined,
+        error: error instanceof Error ? error.message : '请求失败',
+      }));
+    }
+  }, [needsSummary, sourceFilter]);
 
   const loadPublicData = useCallback(async () => {
-    await Promise.all([loadFeed(), loadOverview()]);
-  }, [loadFeed, loadOverview]);
+    await Promise.all([loadFeed(), loadOverview(), loadSummary()]);
+  }, [loadFeed, loadOverview, loadSummary]);
 
   // Reset page to 1 when filters change
   useEffect(() => {
@@ -157,6 +181,11 @@ export function usePublicData(showToast: ShowToast, loadDashboard: boolean) {
     return () => activeOverview.current?.abort();
   }, [loadOverview]);
 
+  useEffect(() => {
+    void loadSummary();
+    return () => activeSummary.current?.abort();
+  }, [loadSummary]);
+
   // Auto-refresh every 5 minutes
   useEffect(() => {
     if (!autoRefresh) return;
@@ -168,6 +197,7 @@ export function usePublicData(showToast: ShowToast, loadDashboard: boolean) {
 
   const currentFeed = feed?.query === query ? feed : null;
   const stories = currentFeed?.data?.data ?? EMPTY_STORIES;
+  const currentSummary = summary?.filter === sourceFilter ? summary : null;
   const games = useMemo(() => Object.keys(allFacets.byGame || {}).filter(g => g.trim()).sort(), [allFacets]);
   // /public/sources only returns enabled sources; quiet works remain selectable.
   const configuredGames = useMemo(() => loadedSources === null ? null
@@ -178,14 +208,16 @@ export function usePublicData(showToast: ShowToast, loadDashboard: boolean) {
 
   return {
     stories,
-    summaryStories,
+    summaryStories: currentSummary?.stories,
+    summaryError: currentSummary?.error,
+    retrySummary: loadSummary,
     sources,
     stats,
     configuredGames,
     facets: currentFeed?.data?.facets ?? EMPTY_FACETS,
     allFacets,
     pagination: currentFeed?.data?.pagination ?? { page, limit: 20, total: 0, totalPages: 0 },
-    loading: loadDashboard ? (currentFeed?.pending ?? true) : sourcesLoading,
+    loading: needsFeed ? (currentFeed?.pending ?? true) : (needsSources || needsStats || filterFacets) && sourcesLoading,
     feedError: currentFeed?.error,
     autoRefresh,
     setAutoRefresh,

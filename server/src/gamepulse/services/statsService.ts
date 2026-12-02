@@ -15,6 +15,7 @@ export interface AnalysisGroupRow {
 
 export interface PublicStatsResult {
   total: number;
+  analyzedCount: number;
   today: number;
   high: number;
   byGame: Record<string, number>;
@@ -77,8 +78,9 @@ async function computePublicStats(now = new Date()): Promise<PublicStatsResult> 
   firstTrendHour.setHours(now.getHours() - 23, 0, 0, 0);
   const publicWhere = andWhere(publicVisibilityWhere(), { eventArchived: false });
 
-  const [total, todayCount, highCount, byGame, byKind, sourceHealth, analysisGroups, recentItems] = await Promise.all([
+  const [total, analyzedCount, todayCount, highCount, byGame, byKind, sourceHealth, analysisGroups, recentItems] = await Promise.all([
     prisma.feedItem.count({ where: publicWhere }),
+    prisma.feedItem.count({ where: andWhere(publicWhere, { analysis: { is: { status: 'completed' } } }) }),
     prisma.feedItem.count({ where: andWhere(publicWhere, { createdAt: { gte: today } }) }),
     prisma.feedItem.count({
       where: andWhere(publicWhere, { analysis: { is: { importance: { in: ['high', 'urgent'] } } } }),
@@ -103,6 +105,7 @@ async function computePublicStats(now = new Date()): Promise<PublicStatsResult> 
   const breakdown = buildAnalysisBreakdown(analysisGroups);
   return {
     total,
+    analyzedCount,
     today: todayCount,
     high: highCount,
     byGame: Object.fromEntries(byGame.map(item => [item.game, item._count.game])),

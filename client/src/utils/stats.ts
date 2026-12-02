@@ -13,7 +13,7 @@ export function summarizeHealth(sources: Source[]) {
   );
 }
 
-export function estimateDedupRate(stories: Story[]): number {
+export function pageMergePercentage(stories: Story[]): number {
   const totalItems = stories.reduce((sum, story) => sum + story.itemCount, 0);
   if (!totalItems) return 0;
   return Math.round(((totalItems - stories.length) / totalItems) * 100);

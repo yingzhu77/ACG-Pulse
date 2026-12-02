@@ -81,6 +81,7 @@
 约束：
 
 - 统计语义是 FeedItem 条数，不是 Story 数。
+- `analyzedCount` 统计同一公开范围内已完成分析的原文数，包括规则兜底，排除待处理和失败记录。采集重复拦截和本页的事件合并比例分别计量。
 - `REPORT_TIMEZONE` 仍用于部分旧统计和周报；新日报固定使用 `Asia/Shanghai`。
 
 ### `GET /api/public/sources`

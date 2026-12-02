@@ -164,7 +164,7 @@ function escapeFTS5(query: string): string {
 export async function searchFeedItems(
   query: string,
   options: { limit?: number; offset?: number } = {}
-): Promise<{ feedItemIds: string[]; total: number }> {
+): Promise<{ feedItemIds: string[]; total: number; indexUnavailable?: true }> {
   const { limit = 100, offset = 0 } = options;
   const safeQuery = escapeFTS5(query);
 
@@ -173,7 +173,7 @@ export async function searchFeedItems(
   }
 
   if (!(await ftsExists())) {
-    return { feedItemIds: [], total: 0 };
+    return { feedItemIds: [], total: 0, indexUnavailable: true };
   }
 
   try {
@@ -195,7 +195,7 @@ export async function searchFeedItems(
     };
   } catch (error) {
     console.warn('FTS5 search failed, falling back:', error);
-    return { feedItemIds: [], total: 0 };
+    return { feedItemIds: [], total: 0, indexUnavailable: true };
   }
 }
 
@@ -214,10 +214,10 @@ export async function isFTS5Ready(): Promise<boolean> {
     console.warn(`[FTS5] Index has outdated triggers: ${legacyTriggers.join(', ')}`);
     return false;
   }
-  const count = await prisma.$queryRawUnsafe<Array<{ cnt: number }>>(
-    `SELECT COUNT(*) as cnt FROM ${FTS_TABLE}`
+  const first = await prisma.$queryRawUnsafe<Array<{ present: number }>>(
+    `SELECT 1 AS present FROM ${FTS_TABLE} LIMIT 1`
   );
-  return Number(count[0]?.cnt || 0) > 0;
+  return first.length > 0;
 }
 
 /**

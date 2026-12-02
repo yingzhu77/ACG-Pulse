@@ -41,6 +41,8 @@ function App() {
   // Event and edition panels supply their titles from the same public data shown on screen.
   usePageTitle(view === 'event' || view === 'daily' ? undefined : viewTitles[view]);
   const readingView = view === 'today' || view === 'event' || view === 'daily' || view === 'favorites';
+  const [summaryOpen, setSummaryOpen] = useState(false);
+  const [filtersOpen, setFiltersOpen] = useState(false);
   const [readingRefresh, setReadingRefresh] = useState(0);
   const drawerRef = useRef<HTMLDialogElement>(null);
   const isMobile = useSyncExternalStore(subscribeToViewport, isNarrowScreen);
@@ -50,7 +52,15 @@ function App() {
     return () => window.removeEventListener('popstate', closeDrawer);
   }, [closeDrawer]);
 
-  const publicData = usePublicData(showToast, !readingView);
+  const filterFacets = !readingView && view !== 'feed' && filtersOpen;
+  const publicData = usePublicData(showToast, {
+    feed: view === 'feed',
+    sources: view === 'today' || view === 'feed' || filterFacets,
+    // Feed uses byGame to subscribe to real-time updates even with its summary closed.
+    stats: view === 'feed' || view === 'insights',
+    filterFacets,
+    summary: view === 'feed' && summaryOpen,
+  });
   const featured = useFeaturedGame(publicData.configuredGames);
   const admin = useAdmin(showToast, publicData.loadPublicData);
   const bookmarks = useFavorites();
@@ -153,7 +163,8 @@ function App() {
   const sidebar = (
     <Sidebar view={activeView} onViewChange={changeView} theme={theme} setTheme={setTheme}
       onOpenAdmin={openAdmin} onClose={isMobile ? closeDrawer : undefined}>
-      {!readingView && <details className="workspace-filters">
+      {!readingView && <details className="workspace-filters" open={filtersOpen}
+        onToggle={event => setFiltersOpen(event.currentTarget.open)}>
         <summary><Filter size={17} aria-hidden="true" />动态筛选<ChevronDown size={15} aria-hidden="true" /></summary>
         <GameFilterPanel games={publicData.games} facets={publicData.facets} allFacets={publicData.allFacets}
           sourceFilter={publicData.sourceFilter} setSourceFilter={filterSource}
@@ -226,10 +237,18 @@ function App() {
               </Suspense>
             )}
           </main>
-          {view === 'feed' && <details className="workspace-summary">
+          {view === 'feed' && <details className="workspace-summary" open={summaryOpen}
+            onToggle={event => setSummaryOpen(event.currentTarget.open)}>
             <summary>运行概览</summary>
-            <SummaryColumn stats={publicData.stats} sources={publicData.sources} health={publicData.health}
-              stories={publicData.stories} hotStories={publicData.summaryStories} navigate={navigate} />
+            {summaryOpen && <>
+              {publicData.summaryError && <div className="reading-notice" role="status">
+                <span>概览中的热门动态加载失败。</span>
+                <button className="reading-link" onClick={publicData.retrySummary}>重试</button>
+              </div>}
+              {!publicData.summaryStories && !publicData.summaryError && <p className="reading-empty" role="status">正在加载热门动态…</p>}
+              <SummaryColumn stats={publicData.stats} sources={publicData.sources} health={publicData.health}
+                stories={publicData.stories} hotStories={publicData.summaryStories} navigate={navigate} />
+            </>}
           </details>}
         </div>
       </div>
