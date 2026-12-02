@@ -34,6 +34,8 @@ export default function setup(): () => void {
     // Empty env files keep any Prisma CLI auto-loading away from a developer's real environment.
     fs.writeFileSync(path.join(resolvedRoot, '.env'), '');
     fs.writeFileSync(path.join(prismaTarget, '.env'), '');
+    // Prisma on Windows needs the empty SQLite file to exist before migrate deploy.
+    fs.writeFileSync(resolvedDb, '', { flag: 'wx', mode: 0o600 });
 
     // Running from the temp directory keeps the CLI from discovering server/prisma.config.ts
     // or loading server/.env; the copied migrations are applied to the temp database.
@@ -60,8 +62,8 @@ export default function setup(): () => void {
         `Prisma migrate deploy failed with status ${result.status}\n${result.stdout || ''}\n${result.stderr || ''}`
       );
     }
-    if (!fs.existsSync(resolvedDb)) {
-      throw new Error(`Prisma reported success but the test database is missing: ${resolvedDb}`);
+    if (!fs.statSync(resolvedDb, { throwIfNoEntry: false })?.size) {
+      throw new Error(`Prisma reported success but the test database is missing or empty: ${resolvedDb}`);
     }
   } catch (error) {
     fs.rmSync(resolvedRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });

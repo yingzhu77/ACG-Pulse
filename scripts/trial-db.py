@@ -83,7 +83,8 @@ def sqlite_ro(path: Path) -> sqlite3.Connection:
 
 
 def flush_file(path: Path) -> None:
-    with path.open('rb') as handle:
+    # Windows requires write access to flush the staged file to disk.
+    with path.open('r+b') as handle:
         os.fsync(handle.fileno())
 
 

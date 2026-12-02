@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [master]
+    branches: [master, feat/daily-reading-cycle]
   pull_request:
     branches: [master]
 
@@ -41,6 +41,26 @@ jobs:
       - run: cd client && npm run lint
       - run: cd client && npx tsc --noEmit
       - run: cd client && npm run build
+
+  windows-trial:
+    name: Windows trial database
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: server/package-lock.json
+      - run: npm ci
+        working-directory: server
+      - run: npm run db:generate
+        working-directory: server
+        env:
+          DATABASE_URL: file:./dev.db
+      - run: npm test -- events.integration.test.ts
+        working-directory: server
+      - run: python scripts/test_trial_db.py
 
   docker:
     name: Docker Build
