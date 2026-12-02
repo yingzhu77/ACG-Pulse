@@ -34,7 +34,7 @@ describe('feed item identity backfill', () => {
     ]);
 
     expect(plan.duplicateIds).toEqual(['low']);
-    expect(plan.assignments).toEqual([{ id: 'high', identityKey: 'bilibili:BV1JEJT6QEUN' }]);
+    expect(plan.assignments).toEqual([{ id: 'high', identityKey: 'v2:bilibili:BV1JEjt6QEuN' }]);
   });
 
   test('never merges identical identities from different sources', () => {
@@ -54,6 +54,16 @@ describe('feed item identity backfill', () => {
     ]);
 
     expect(plan.duplicateIds).toEqual(['pending']);
+    expect(plan.assignments).toEqual([]);
+  });
+
+  test('keeps established and event-linked IDs when changed GUIDs now resolve to the same permalink', () => {
+    const plan = planFeedItemIdentityBackfill([
+      candidate({ id: 'old-a', identityKey: 'external:a' }),
+      candidate({ id: 'old-b', externalId: 'B', identityKey: 'external:b' }),
+      candidate({ id: 'linked', externalId: 'C', eventId: 'old-event' })
+    ]);
+    expect(plan.duplicateIds).toEqual([]);
     expect(plan.assignments).toEqual([]);
   });
 });

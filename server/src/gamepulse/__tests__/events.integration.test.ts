@@ -23,6 +23,7 @@ vi.mock('../../db.js', async () => {
 import { prisma } from '../../db.js';
 import { archiveFeedOverflow, eventProjection, splitEventItem, syncEvents } from '../services/events.js';
 import { aggregateFeedItemsToStories } from '../storyAggregation.js';
+import { buildFeedItemIdentityKey } from '../itemIdentity.js';
 import storiesRouter from '../routes/stories.js';
 import { ensureFTS5, isFTS5Ready } from '../search.js';
 
@@ -35,10 +36,10 @@ let secondSourceId: string;
 let server: ReturnType<ReturnType<typeof express>['listen']>;
 let base: string;
 
-async function add(input: { n: string; title: string; hour: number; url?: string; source?: string; body?: string; category?: string; itemKind?: string; visibility?: 'public' | 'muted' | 'hidden' }) {
+async function add(input: { n: string; title: string; hour: number; url?: string; game?: string; source?: string; body?: string; category?: string; itemKind?: string; visibility?: 'public' | 'muted' | 'hidden' }) {
   return prisma.feedItem.create({ data: {
     sourceId: input.source || sourceId,
-    game,
+    game: input.game ?? game,
     sourceType: 'rss',
     itemKind: input.itemKind || 'official_post',
     externalId: input.n,
@@ -265,6 +266,92 @@ describe('persistent events and archive', () => {
       expect((await request(path, '%')).pagination.total).toBe(1);
       expect((await request(path, '_')).pagination.total).toBe(1);
     }
+  });
+
+  it('groups distinctive syndicated reports without a model, retaining both sources and the original event ID', async () => {
+    const title = '「云泽图册」北门观测站迁入港区';
+    const body = '云泽图册中的北门观测站本周迁入新港区，已兑换的通行证仍然有效。旅行者可以从新渡口直接前往观测站，与驻场研究员交谈并查看新的潮汐记录。';
+    const original = await add({ n: 'atlas-origin', title, body, hour: 250 });
+    const wrapped = await add({ n: 'atlas-copy', title: `【转载】【${game}】${title}`, body, hour: 251, source: secondSourceId });
+    const third = await prisma.source.create({ data: { name: '第三方周刊', game, type: 'rss' } });
+    const subtitled = await add({ n: 'atlas-subtitle', title: title + '｜附渡口交通信息', body, hour: 252, source: third.id });
+    await prisma.analysis.deleteMany({ where: { feedItemId: { in: [original.id, wrapped.id, subtitled.id] } } });
+    await syncEvents();
+    const id = (await prisma.feedItem.findUniqueOrThrow({ where: { id: original.id } })).eventId!;
+    await Promise.all([syncEvents(), syncEvents()]);
+    const response = await (await fetch(`${base}/stories/${id}`)).json();
+    expect(response.data).toMatchObject({ id, itemCount: 3, sourceCount: 3, progress: [] });
+    expect(response.data.sources.map((entry: { url: string }) => entry.url).sort())
+      .toEqual([original.url, wrapped.url, subtitled.url].sort());
+  });
+
+  it('keeps recurring posts, conflicting versions and media kinds distinct and declines ambiguous coverage', async () => {
+    const title = '港区本期补给兑换中心开放';
+    const copy = await add({ n: 'repeat-mirror', title, hour: 270, source: secondSourceId });
+    const first = await add({ n: 'repeat-first', title, hour: 271 });
+    const next = await add({ n: 'repeat-next', title, hour: 272 });
+    const third = await prisma.source.create({ data: { name: '港口通讯', game, type: 'rss' } });
+    const ambiguous = await add({ n: 'repeat-ambiguous', title, hour: 273, source: third.id });
+    const wrongKind = await add({ n: 'repeat-video', title, hour: 274, itemKind: 'creator_video', source: third.id });
+    const a = await add({ n: 'punctuation-a', title: '1.23版本航海日志汇编', hour: 275 });
+    const b = await add({ n: 'punctuation-b', title: '12.3版本航海日志汇编', hour: 276, source: secondSourceId });
+    const root = 'https://portal.example/';
+    const portalA = await add({ n: 'portal-a', title: '盐田展示馆展品说明', url: root, hour: 277 });
+    const portalB = await add({ n: 'portal-b', title: '港口乐队航海音乐会', url: root, hour: 278, source: secondSourceId });
+    await syncEvents();
+    const ids = await Promise.all([copy, first, next, ambiguous, wrongKind, a, b, portalA, portalB].map(async item =>
+      (await prisma.feedItem.findUniqueOrThrow({ where: { id: item.id } })).eventId));
+    expect(ids.every(Boolean)).toBe(true);
+    expect(ids[0]).toBe(ids[1]);
+    expect(new Set(ids).size).toBe(ids.length - 1);
+  });
+
+  it('recognizes alternate URLs for the same platform article only within its work and preserves manual splits', async () => {
+    const title = '雾谷夜航技术演示实录';
+    const original = await add({ n: 'platform-origin', title, hour: 300, url: 'https://www.bilibili.com/video/BV161Tr6ME6E/' });
+    const copy = await add({ n: 'platform-copy', title: '本周演示视频', hour: 301, source: secondSourceId,
+      url: 'https://m.bilibili.com/video/BV161Tr6ME6E?share_source=copy' });
+    const other = await add({ n: 'another-work', game: '其他作品', title, hour: 302, url: original.url });
+    await syncEvents();
+    const id = (await prisma.feedItem.findUniqueOrThrow({ where: { id: original.id } })).eventId!;
+    expect(await prisma.feedItem.findUniqueOrThrow({ where: { id: copy.id } })).toMatchObject({ eventId: id, eventProgress: false });
+    expect((await prisma.feedItem.findUniqueOrThrow({ where: { id: other.id } })).eventId).not.toBe(id);
+    const third = await prisma.source.create({ data: { name: '雾谷新闻', game, type: 'rss' } });
+    const independent = await add({ n: 'manual-member', title, hour: 303, source: third.id });
+    await syncEvents();
+    expect((await prisma.feedItem.findUniqueOrThrow({ where: { id: independent.id } })).eventId).toBe(id);
+    const splitId = await splitEventItem(independent.id);
+    const fourth = await prisma.source.create({ data: { name: '晚报', game, type: 'rss' } });
+    const unresolved = await add({ n: 'manual-ambiguous', title, hour: 304, source: fourth.id });
+    const exact = await add({ n: 'manual-repost', title: '单篇转发', url: independent.url, hour: 305, source: secondSourceId });
+    await syncEvents();
+    const unresolvedId = (await prisma.feedItem.findUniqueOrThrow({ where: { id: unresolved.id } })).eventId;
+    expect([id, splitId]).not.toContain(unresolvedId);
+    expect((await prisma.feedItem.findUniqueOrThrow({ where: { id: exact.id } })).eventId).toBe(splitId);
+    expect((await eventProjection(id))?.id).toBe(id);
+  });
+
+  it('matches late exact originals but never rolls a two-week campaign forward through another member', async () => {
+    const title = '《潮涌之路》8.1 版本';
+    const first = await add({ n: 'horizon-anchor', title: title + '前瞻', hour: 600 });
+    await syncEvents();
+    const id = (await prisma.feedItem.findUniqueOrThrow({ where: { id: first.id } })).eventId!;
+    const launch = await add({ n: 'horizon-launch', title: title + '更新公告', hour: 600 + 13 * 24 });
+    await syncEvents();
+    expect((await prisma.feedItem.findUniqueOrThrow({ where: { id: launch.id } })).eventId).toBe(id);
+    const lateAnnouncement = await add({ n: 'horizon-wrapped', title: title + '维护公告', hour: 600 + 25 * 24 });
+    await syncEvents(); // No other input in the batch brings the original anchor back into the time window.
+    expect((await prisma.feedItem.findUniqueOrThrow({ where: { id: lateAnnouncement.id } })).eventId).not.toBe(id);
+    const sameUrl = await add({ n: 'horizon-exact', title: '原文归档', url: first.url, source: secondSourceId, hour: 1800 });
+    await syncEvents();
+    expect((await prisma.feedItem.findUniqueOrThrow({ where: { id: sameUrl.id } })).eventId).toBe(id);
+    // New collector rows also have a comparable persisted article key even when the URLs differ.
+    const otherUrl = await add({ n: 'horizon-tracking', title: '索引中的原文', url: first.url + '?utm_source=reader',
+      source: secondSourceId, hour: 2400 });
+    const identityKey = buildFeedItemIdentityKey(first);
+    await prisma.feedItem.updateMany({ where: { id: { in: [first.id, otherUrl.id] } }, data: { identityKey } });
+    await syncEvents();
+    expect((await prisma.feedItem.findUniqueOrThrow({ where: { id: otherUrl.id } })).eventId).toBe(id);
   });
 
 });

@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import type { Prisma } from '@prisma/client';
 import { prisma } from '../../db.js';
-import { canonicalizeIdentityUrl } from '../itemIdentity.js';
+import { feedIdentity } from '../itemIdentity.js';
 import {
-  aggregateFeedItemsToStories, isLowValueNotice, legacyComparableTitle, legacyStoryIdForItem,
-  pairHasStrongLegacyOverlap, presentEventItems, toPublicFeedItem,
+  aggregateFeedItemsToStories, isLowValueNotice, legacyStoryIdForItem,
+  areCategoriesCompatible, pairHasStrongLegacyOverlap, presentEventItems, toPublicFeedItem,
   type PublicFeedItem, type PublicStory
 } from '../storyAggregation.js';
 import type { FeedItemWithRelations } from '../types.js';
@@ -22,7 +22,7 @@ export const eventPublicWhere = {
 } satisfies Prisma.FeedItemWhereInput;
 
 type EventMember = FeedItemWithRelations & { eventId?: string | null; eventProgress?: boolean };
-type Candidate = { item: PublicFeedItem; eventId: string; progress: boolean; split: boolean };
+type Candidate = { item: PublicFeedItem; eventId: string; progress: boolean; split: boolean; isAnchor: boolean };
 const HOUR = 3_600_000;
 const MATCH_HORIZON = 14 * 24 * HOUR;
 const MAX_EVENT_ARCHIVE_ITEMS = 3;
@@ -33,9 +33,21 @@ function itemTime(item: Pick<PublicFeedItem, 'publishedAt' | 'createdAt'>): numb
   return (item.publishedAt || item.createdAt).getTime();
 }
 
+const identities = new WeakMap<PublicFeedItem, ReturnType<typeof feedIdentity>>();
+function origin(item: PublicFeedItem): ReturnType<typeof feedIdentity> {
+  const cached = identities.get(item);
+  if (cached) return cached;
+  const identity = feedIdentity(item);
+  identities.set(item, identity);
+  return identity;
+}
+
 function sameArticle(a: PublicFeedItem, b: PublicFeedItem): boolean {
-  return Boolean(a.url && b.url && canonicalizeIdentityUrl(a.url) === canonicalizeIdentityUrl(b.url))
-    || Boolean(a.sourceId === b.sourceId && a.externalId && a.externalId === b.externalId);
+  const left = origin(a);
+  const right = origin(b);
+  if (left.article && right.article) return left.article === right.article;
+  // An RSS GUID is often its link, including non-article links such as a channel homepage.
+  return Boolean(a.sourceId === b.sourceId && left.guid && left.guid === right.guid);
 }
 
 const LIFECYCLE_CATEGORY = new Set(['version', 'announcement', 'event', 'other']);
@@ -50,22 +62,45 @@ const CAMPAIGN_STAGE = [
   /版本.{0,24}(?:PV|宣传片)|(?:PV|宣传片).{0,24}版本/i
 ];
 const UNRELATED_CAMPAIGN_CUE = /创作者|二创|征集|周边|抽奖|同人|同人创作|投稿激励|生日|角色演示|角色PV|角色宣传片|角色预告|干员PV|角色故事|角色介绍|联动|皮肤|商店/i;
-const GENERIC_MARKER = /^(?:版本(?:更新|说明|活动)?|官方(?:公告|消息)?|更新(?:公告|说明)?|全新版本|特别节目|前瞻(?:直播)?|活动(?:指南|预告)?|公告|维护(?:公告)?|更新|详情|新版本)$/;
+const GENERIC_MARKER = /^(?:版本(?:更新|说明|活动)?|官方(?:公告|消息)?|更新(?:公告|说明)?|全新版本|特别节目|前瞻(?:直播)?|活动(?:指南|预告)?|公告|维护(?:公告)?|更新|详情|新版本|转载|转发|同步发布|资讯|新闻)$/;
 
-function explicitMarkers(item: PublicFeedItem): Set<string> {
+const compactText = (value: string) => value.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+
+function headlineKey(item: PublicFeedItem): string {
+  // Drop only explicit attribution wrappers. Wording in the headline itself can distinguish two posts.
+  const labels = new Set([compactText(item.game), compactText(item.source.name), '官方', '转载', '转发', '同步发布']);
+  const title = item.title.normalize('NFKC').replace(/^\s*(?:转载|转发|同步发布)\s*:\s*/i, '');
+  const withoutLabels = title.replace(/^(?:\s*(?:\[[^\]]+\]|【[^】]+】|《[^》]+》))+/, prefix =>
+    prefix.replace(/\[([^\]]+)\]|【([^】]+)】|《([^》]+)》/g, (label, a, b, c) =>
+      labels.has(compactText(a || b || c)) ? '' : label));
+  return withoutLabels.toLowerCase().match(/[\p{L}\p{N}]+|(?<=\d)[./:-](?=\d)/gu)?.join('') ?? '';
+}
+
+type HeadlineEvidence = { key: string; versions: Set<string>; names: Set<string> };
+const headlineCache = new WeakMap<PublicFeedItem, HeadlineEvidence>();
+
+function headlineEvidence(item: PublicFeedItem): HeadlineEvidence {
+  const cached = headlineCache.get(item);
+  if (cached) return cached;
   // Explicit markers from the headline only; summary/AI keywords are not event identity.
   const title = item.title.normalize('NFKC').toLowerCase();
-  const markers = new Set<string>();
+  const markers: HeadlineEvidence = { key: headlineKey(item), versions: new Set(), names: new Set() };
   for (const match of title.matchAll(/(?:\bv\s*|版本\s*)?(\d+\.\d+(?:\.\d+)?)(?=\D|$)/gi)) {
-    markers.add(`version:${match[1]}`);
+    markers.versions.add(match[1]);
   }
   for (const match of title.matchAll(/[《「『【](.{2,24}?)[》」』】]/g)) {
-    const key = legacyComparableTitle(match[1]);
-    if (key.length >= 2 && !GENERIC_MARKER.test(key) && key !== legacyComparableTitle(item.game)) {
-      markers.add(`name:${key}`);
+    const key = compactText(match[1]);
+    if (key.length >= 2 && !GENERIC_MARKER.test(key)
+      && key !== compactText(item.game) && key !== compactText(item.source.name)) {
+      markers.names.add(key);
     }
   }
+  headlineCache.set(item, markers);
   return markers;
+}
+
+function conflict(left: Set<string>, right: Set<string>): boolean {
+  return left.size > 0 && right.size > 0 && (left.size !== right.size || [...left].some(value => !right.has(value)));
 }
 
 const VERSION_PV_TITLE = /版本.{0,24}(?:PV|宣传片)|(?:PV|宣传片).{0,24}版本/i;
@@ -80,7 +115,7 @@ export function isOfficialVersionPV(item: PublicFeedItem): boolean {
     || UNRELATED_CAMPAIGN_CUE.test(item.title) || CREATOR_PV_CUE.test(item.title)
     || !(VERSION_PV_TITLE.test(item.title)
       || (item.analysis?.category === 'pv' && VERSION_PREVIEW_TITLE.test(item.title)))) return false;
-  return [...explicitMarkers(item)].some(marker => marker.startsWith('version:'));
+  return headlineEvidence(item).versions.size > 0;
 }
 
 function campaignStage(item: PublicFeedItem): number {
@@ -102,49 +137,60 @@ function isLifecycle(item: PublicFeedItem): boolean {
 export function matchEventCampaign(a: PublicFeedItem, b: PublicFeedItem): boolean {
   if (a.game !== b.game || Math.abs(itemTime(a) - itemTime(b)) > MATCH_HORIZON
     || !isLifecycle(a) || !isLifecycle(b) || campaignStage(a) < 0 || campaignStage(b) < 0) return false;
-  const am = explicitMarkers(a);
-  const bm = explicitMarkers(b);
-  const av = [...am].filter(key => key.startsWith('version:'));
-  const bv = [...bm].filter(key => key.startsWith('version:'));
-  const an = [...am].filter(key => key.startsWith('name:'));
-  const bn = [...bm].filter(key => key.startsWith('name:'));
-  // A common version number cannot overrule two explicit, conflicting event names.
-  if (av.length && bv.length && !av.some(key => bm.has(key))) return false;
-  if (an.length && bn.length && !an.some(key => bm.has(key))) return false;
-  const sharedName = an.some(key => bm.has(key));
-  const sharedVersion = av.some(key => bm.has(key));
+  const am = headlineEvidence(a);
+  const bm = headlineEvidence(b);
+  // A list of two named campaigns or versions cannot identify just one of them.
+  if (conflict(am.versions, bm.versions) || conflict(am.names, bm.names)) return false;
+  const sharedName = am.names.size > 0 && bm.names.size > 0;
+  const sharedVersion = am.versions.size > 0 && bm.versions.size > 0;
   const aVersionPv = isOfficialVersionPV(a);
   const bVersionPv = isOfficialVersionPV(b);
   if (aVersionPv || bVersionPv) {
     if (!a.source.isOfficial || !b.source.isOfficial || !sharedVersion) return false;
     // Do not pick between two named campaigns merely because the game and version match.
-    if (an.length || bn.length) return sharedName;
+    if (am.names.size || bm.names.size) return sharedName;
     return [a, b].every(item => isOfficialVersionPV(item) || EXPLICIT_VERSION_HEADLINE.test(item.title));
   }
-  return sharedName || (sharedVersion && !an.length && !bn.length
+  return sharedName || (sharedVersion && !am.names.size && !bm.names.size
     && EXPLICIT_VERSION_HEADLINE.test(a.title) && EXPLICIT_VERSION_HEADLINE.test(b.title));
 }
 
 function eventMatch(a: PublicFeedItem, b: PublicFeedItem): 0 | 1 | 2 {
   if (a.game !== b.game) return 0;
   const timeGap = Math.abs(itemTime(a) - itemTime(b));
-  const aTitle = legacyComparableTitle(a.title);
-  const bTitle = legacyComparableTitle(b.title);
-  const pvSide = [a, b].some(item => VERSION_PV_TITLE.test(item.title)
-    || (item.analysis?.category === 'pv' && VERSION_PREVIEW_TITLE.test(item.title)));
-  if (pvSide) return matchEventCampaign(a, b) ? 2 : 0;
-  if (timeGap <= 48 * HOUR && aTitle === bTitle && aTitle.length >= 6 && !GENERIC_MARKER.test(aTitle)) return 2;
+  if (timeGap > MATCH_HORIZON) return 0;
   if (matchEventCampaign(a, b)) return 2;
+  if ([a, b].some(item => VERSION_PV_TITLE.test(item.title)
+    || (item.analysis?.category === 'pv' && VERSION_PREVIEW_TITLE.test(item.title)))) return 0;
+  // Two posts from one publisher may reuse exactly the same title for different issues.
+  if (a.sourceId === b.sourceId || timeGap > 48 * HOUR || a.itemKind !== b.itemKind) return 0;
+  const compatible = areCategoriesCompatible(a, b);
+  // Two official publications can classify the same notice as either an event or a version update.
+  if (!compatible && !(isLifecycle(a) && isLifecycle(b))) return 0;
+  const markers = headlineEvidence(a);
+  const otherMarkers = headlineEvidence(b);
+  if (conflict(markers.versions, otherMarkers.versions) || conflict(markers.names, otherMarkers.names)) return 0;
+  const aTitle = markers.key;
+  const bTitle = otherMarkers.key;
+  if (aTitle === bTitle && aTitle.length >= 6) {
+    const specificTitle = aTitle.replace(compactText(a.game), '').replace(
+      /特别节目|前瞻直播|兑换中心|更新说明|官方|活动|版本|公告|更新|资讯|通知|维护|全新|限时|正式|开启|上线|发布|说明|详情|提醒/g, '');
+    if (specificTitle.length >= 2) return 2;
+  }
   // Require actual headline evidence in addition to the legacy AI-keyword rule.
   // A game name and generic news vocabulary alone have no identity value.
-  if (timeGap <= 24 * HOUR && pairHasStrongLegacyOverlap(a, b)) {
-    const markers = explicitMarkers(a);
-    const otherMarkers = explicitMarkers(b);
-    const versions = [...markers].filter(key => key.startsWith('version:'));
-    if (versions.length && [...otherMarkers].some(key => key.startsWith('version:'))
-      && !versions.some(key => otherMarkers.has(key))) return 0;
-    if ([...otherMarkers].some(key => key.startsWith('name:') && markers.has(key))
-      && !UNRELATED_CAMPAIGN_CUE.test(a.title) && !UNRELATED_CAMPAIGN_CUE.test(b.title)) return 1;
+  if (!compatible || timeGap > 24 * HOUR || UNRELATED_CAMPAIGN_CUE.test(a.title) || UNRELATED_CAMPAIGN_CUE.test(b.title)
+    || CREATOR_PV_CUE.test(a.title) || CREATOR_PV_CUE.test(b.title)) return 0;
+  if (!markers.names.size || !otherMarkers.names.size) return 0;
+  if (pairHasStrongLegacyOverlap(a, b)) return 1;
+  // A syndicated article may add an editor's subtitle. Require the complete shorter
+  // headline and a substantial matching body, never a substring or an AI summary alone.
+  const shorter = aTitle.length < bTitle.length ? aTitle : bTitle;
+  if (shorter.length >= 10 && aTitle !== bTitle && aTitle.includes(shorter) && bTitle.includes(shorter)
+    && a.content.length < 5000 && b.content.length < 5000) {
+    const body = a.content.normalize('NFKC').replace(/\s+/g, '').trim();
+    if (body.length >= 50 && body === b.content.normalize('NFKC').replace(/\s+/g, '').trim()
+      && [...markers.names].some(name => compactText(body).includes(name))) return 1;
   }
   return 0;
 }
@@ -285,6 +331,7 @@ async function synchronize(): Promise<void> {
       const times = incoming.map(itemTime);
       const earliest = new Date(Math.min(...times) - MATCH_HORIZON);
       const latest = new Date(Math.max(...times) + MATCH_HORIZON);
+      const identityKeys = [...new Set(incoming.flatMap(item => item.identityKey ? [item.identityKey] : []))];
       const existing = await tx.feedItem.findMany({
         where: {
           ...knownEventVisibility,
@@ -293,14 +340,16 @@ async function synchronize(): Promise<void> {
           AND: [{ OR: [
             { publishedAt: { gte: earliest, lte: latest } },
             { publishedAt: null, createdAt: { gte: earliest, lte: latest } },
-            { url: { in: [...new Set(incoming.map(item => item.url))] } }
+            { url: { in: [...new Set(incoming.map(item => item.url))] } },
+            { identityKey: { in: identityKeys } }
           ] }]
         },
-        include: eventItemInclude,
-        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }]
+        include: { ...eventItemInclude, event: { select: { createdAt: true } } },
+        orderBy: [{ createdAt: 'asc' }, { publishedAt: 'asc' }, { id: 'asc' }]
       });
       const candidates: Candidate[] = existing.map(row => ({
-        item: toEventEvidenceItem(row), eventId: row.eventId!, progress: row.eventProgress, split: row.eventSplit
+        item: toEventEvidenceItem(row), eventId: row.eventId!, progress: row.eventProgress, split: row.eventSplit,
+        isAnchor: row.createdAt.getTime() === row.event?.createdAt.getTime()
       }));
       const byId = new Map<string, Candidate[]>();
       for (const candidate of candidates) {
@@ -315,15 +364,25 @@ async function synchronize(): Promise<void> {
           for (const [id, members] of byId) {
             // Exact matches may use any report, but fuzzy links need the original
             // representative; this prevents multi-hop drift across events.
-            const anchor = members[0];
             const exact = members.some(member => member.item.game === item.game && sameArticle(member.item, item));
-            const rank = exact ? 3 : anchor.split ? 0 : eventMatch(anchor.item, item);
-            if (rank > 0) matches.set(id, rank);
+            if (exact) { matches.set(id, 3); continue; }
+            const anchor = members.find(member => member.isAnchor);
+            if (!anchor) continue;
+            const rank = eventMatch(anchor.item, item);
+            if (!rank) continue;
+            // Even when a different outlet supplied the anchor, an incoming post cannot
+            // collapse two separate articles from its own outlet on a shared title alone.
+            if (members.some(member => member.item.sourceId === item.sourceId
+              && !matchEventCampaign(member.item, item))) continue;
+            matches.set(id, rank);
           }
         }
         const topRank = Math.max(0, ...matches.values());
         const leaders = [...matches].filter(([, rank]) => rank === topRank);
-        const matchedId = leaders.length === 1 ? leaders[0][0] : null;
+        const leader = leaders.length === 1 ? leaders[0][0] : null;
+        // A manually split group can veto an ambiguous suggestion. Only its actual
+        // article identity authorizes attaching a copy to it.
+        const matchedId = leader && (topRank === 3 || !byId.get(leader)?.some(member => member.split)) ? leader : null;
         const eventId = matchedId || `evt_${randomUUID()}`;
         const group = byId.get(eventId) || [];
         const eventProgress = isMaterialEventProgress(item, group);
@@ -336,7 +395,7 @@ async function synchronize(): Promise<void> {
           if (!matchedId) await tx.event.delete({ where: { id: eventId } });
           continue;
         }
-        const candidate = { item, eventId, progress: eventProgress, split: row.eventSplit };
+        const candidate = { item, eventId, progress: eventProgress, split: row.eventSplit, isAnchor: !matchedId };
         group.push(candidate);
         byId.set(eventId, group);
       }
@@ -394,7 +453,7 @@ function projectMembers(
     const item = toPublicFeedItem(row);
     if (isLowValueNotice(item)) continue;
     visible.push(item);
-    const key = canonicalizeIdentityUrl(item.url) || item.id;
+    const key = origin(item).article ?? item.id;
     const previous = dedup.get(key);
     if (!previous || (item.source.isOfficial && !previous.source.isOfficial)) dedup.set(key, item);
     if (row.id !== firstReportId && row.eventProgress && !progression.some(existing => sameArticle(existing, item))) {

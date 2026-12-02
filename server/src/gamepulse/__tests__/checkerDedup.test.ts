@@ -59,16 +59,15 @@ vi.mock('../../db.js', () => {
       deleteMany: vi.fn(async () => ({ count: 0 }))
     },
     feedItem: {
-      findFirst: vi.fn(async ({ where }: { where: Record<string, unknown> }) => {
-        const sourceId = where.sourceId as string;
-        const conditions = (where.OR || []) as Array<{ identityKey?: string; contentHash?: string; url?: string }>;
-        return mockFeedItems.find(item => item.sourceId === sourceId && conditions.some(condition =>
-          (condition.identityKey && item.identityKey === condition.identityKey)
-          || (condition.contentHash && item.contentHash === condition.contentHash)
-          || (condition.url && item.url === condition.url)
-        )) || null;
+      findMany: vi.fn(async ({ where }: { where: { sourceId: string } }) => mockFeedItems.filter(item => item.sourceId === where.sourceId)),
+      findUniqueOrThrow: vi.fn(async ({ where }: { where: { id: string } }) => {
+        const item = mockFeedItems.find(row => row.id === where.id);
+        if (!item) throw new Error('Missing feed item');
+        return item;
       }),
       findUnique: vi.fn(async ({ where }: { where: Record<string, unknown> }) => {
+        const identity = where.sourceId_identityKey as { sourceId: string; identityKey: string } | undefined;
+        if (identity) return mockFeedItems.find(item => item.sourceId === identity.sourceId && item.identityKey === identity.identityKey) ?? null;
         const key = where.sourceId_contentHash as { sourceId: string; contentHash: string } | undefined;
         if (key) {
           return mockFeedItems.find(f => f.sourceId === key.sourceId && f.contentHash === key.contentHash) || null;
@@ -107,6 +106,12 @@ vi.mock('../../db.js', () => {
         if (!item) throw new Error(`Missing mock feed item: ${where.id}`);
         Object.assign(item, data);
         return item;
+      }),
+      updateMany: vi.fn(async ({ where, data }: { where: { id: string; contentHash: string }; data: Record<string, unknown> }) => {
+        const item = mockFeedItems.find(candidate => candidate.id === where.id && candidate.contentHash === where.contentHash);
+        if (!item) return { count: 0 };
+        Object.assign(item, data);
+        return { count: 1 };
       }),
       count: vi.fn(async () => mockFeedItems.length),
       deleteMany: vi.fn(async () => ({ count: 0 }))

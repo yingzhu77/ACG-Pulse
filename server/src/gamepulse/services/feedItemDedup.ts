@@ -1,5 +1,5 @@
 import { prisma } from '../../db.js';
-import { buildFeedItemIdentityKey } from '../itemIdentity.js';
+import { buildFeedItemIdentityKey, feedIdentity } from '../itemIdentity.js';
 import { invalidatePublicStatsCache } from './statsService.js';
 
 export interface FeedItemIdentityCandidate {
@@ -40,6 +40,8 @@ export function planFeedItemIdentityBackfill(items: FeedItemIdentityCandidate[])
   const groups = new Map<string, FeedItemIdentityCandidate[]>();
 
   for (const item of items) {
+    const evidence = feedIdentity(item);
+    if (!evidence.article && !evidence.guid) continue;
     const identityKey = buildFeedItemIdentityKey(item);
     const groupKey = `${item.sourceId}:${identityKey}`;
     const group = groups.get(groupKey) || [];
@@ -52,7 +54,8 @@ export function planFeedItemIdentityBackfill(items: FeedItemIdentityCandidate[])
 
   for (const group of groups.values()) {
     group.sort((a, b) => {
-      const scoreDiff = candidateScore(b) - candidateScore(a);
+      const scoreDiff = Number(Boolean(b.eventId || b.identityKey)) - Number(Boolean(a.eventId || a.identityKey))
+        || candidateScore(b) - candidateScore(a);
       if (scoreDiff !== 0) return scoreDiff;
       const timeA = (a.publishedAt || a.createdAt).getTime();
       const timeB = (b.publishedAt || b.createdAt).getTime();
@@ -61,8 +64,8 @@ export function planFeedItemIdentityBackfill(items: FeedItemIdentityCandidate[])
 
     const keeper = group[0];
     const identityKey = buildFeedItemIdentityKey(keeper);
-    if (keeper.identityKey !== identityKey) assignments.push({ id: keeper.id, identityKey });
-    duplicateIds.push(...group.slice(1).map(item => item.id));
+    if (!keeper.identityKey && !group.some(item => item.identityKey === identityKey)) assignments.push({ id: keeper.id, identityKey });
+    duplicateIds.push(...group.slice(1).filter(item => !item.eventId && !item.identityKey).map(item => item.id));
   }
 
   return { duplicateIds, assignments };
@@ -84,37 +87,40 @@ export async function backfillFeedItemIdentities(): Promise<{ deleted: number; b
       coverUrl: true,
       publishedAt: true,
       createdAt: true,
+      updatedAt: true,
       analysis: { select: { status: true, importance: true, confidence: true } }
     }
   });
   const plan = planFeedItemIdentityBackfill(items);
   // Identity maintenance must not erase the only original behind a public
   // event address. The event projection already folds repeated URLs.
-  const linkedIds = new Set(items.filter(item => item.eventId).map(item => item.id));
-  const duplicateIds = plan.duplicateIds.filter(id => !linkedIds.has(id));
+  const duplicateIds = plan.duplicateIds;
 
   let deletedCount = 0;
   if (duplicateIds.length > 0) {
     const [, deleted] = await prisma.$transaction([
-      prisma.notification.deleteMany({ where: { feedItemId: { in: duplicateIds } } }),
-      prisma.feedItem.deleteMany({ where: { id: { in: duplicateIds } } })
+      prisma.notification.deleteMany({ where: { feedItem: { is: { id: { in: duplicateIds }, eventId: null, identityKey: null } } } }),
+      prisma.feedItem.deleteMany({ where: { id: { in: duplicateIds }, eventId: null, identityKey: null } })
     ]);
     deletedCount = deleted.count;
   }
 
-  const survivingAssignments = plan.assignments.filter(item => !plan.duplicateIds.includes(item.id));
+  const survivingAssignments = plan.assignments;
+  const previousUpdate = new Map(items.map(item => [item.id, item.updatedAt]));
+  let backfilled = 0;
   for (let offset = 0; offset < survivingAssignments.length; offset += 100) {
     const batch = survivingAssignments.slice(offset, offset + 100);
-    await prisma.$transaction(batch.map(item => prisma.feedItem.update({
-      where: { id: item.id },
-      data: { identityKey: item.identityKey }
+    const results = await prisma.$transaction(batch.map(item => prisma.feedItem.updateMany({
+      where: { id: item.id, identityKey: null, updatedAt: previousUpdate.get(item.id) },
+      data: { identityKey: item.identityKey, updatedAt: previousUpdate.get(item.id) }
     })));
+    backfilled += results.reduce((sum, result) => sum + result.count, 0);
   }
 
-  if (deletedCount > 0 || survivingAssignments.length > 0) {
-    console.log(`[GamePulse] Identity backfill completed: ${survivingAssignments.length} assigned, ${deletedCount} duplicates removed`);
+  if (deletedCount > 0 || backfilled > 0) {
+    console.log(`[GamePulse] Identity backfill completed: ${backfilled} assigned, ${deletedCount} duplicates removed`);
     invalidatePublicStatsCache();
   }
 
-  return { deleted: deletedCount, backfilled: survivingAssignments.length };
+  return { deleted: deletedCount, backfilled };
 }

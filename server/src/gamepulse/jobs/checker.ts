@@ -2,11 +2,11 @@ import type { Server } from 'socket.io';
 import { prisma } from '../../db.js';
 import { createAnalysisTaskIfAbsent, wakeAnalysisQueue } from '../ai/analysisQueue.js';
 import { getAdapter } from '../adapters/registry.js';
-import { contentHash, normalizeUrl, truncate } from '../utils.js';
+import { contentHash, truncate } from '../utils.js';
 import { fetchBilibiliAvatar } from '../adapters/bilibiliVideo.js';
 import { getHealthLogRetentionDays, getMaxFeedItems } from '../config.js';
 import { invalidatePublicStatsCache } from '../services/statsService.js';
-import { buildFeedItemIdentityKey } from '../itemIdentity.js';
+import { articleUrlKey, buildFeedItemIdentityKey, feedIdentity } from '../itemIdentity.js';
 import { archiveFeedOverflow } from '../services/events.js';
 
 let checkRunning = false;
@@ -107,48 +107,73 @@ async function checkSource(
     );
     // The first non-empty successful harvest establishes the baseline for this source.
     const isSourceBackfill = !source.firstIngestAt;
+    // Exact current keys use the unique index. Only a miss needs historical
+    // URL/GUID evidence; read lightweight identity columns once per source check.
+    type StoredIdentity = { id: string; article: string | null; guid: string | null };
+    let previous: Map<string, StoredIdentity> | undefined;
+    let unresolvedCount = 0;
 
     for (const raw of rawItems) {
-      const normalizedUrl = normalizeUrl(raw.url);
-      const identityKey = buildFeedItemIdentityKey(raw);
+      const incoming = feedIdentity(raw);
+      if (!incoming.article && !incoming.guid) {
+        unresolvedCount++;
+        continue;
+      }
+      const incomingKey = buildFeedItemIdentityKey(raw);
       const title = truncate(raw.title, 500) || 'Untitled';
       const content = truncate(raw.content, 5000) || raw.title;
       const authorName = truncate(raw.authorName || source.name, 120);
       const authorUrl = truncate(raw.authorUrl, 500);
       const coverUrl = truncate(raw.coverUrl, 1000);
       const sourcePublishedAt = raw.publishedAt && Number.isFinite(raw.publishedAt.getTime()) ? raw.publishedAt : null;
-      const hash = contentHash([identityKey, title, content, sourcePublishedAt?.toISOString()]);
-      const existing = await prisma.feedItem.findFirst({
-        where: {
-          sourceId: source.id,
-          OR: [{ identityKey }, { contentHash: hash }, { url: normalizedUrl }]
+      let existing = await prisma.feedItem.findUnique({ where: { sourceId_identityKey: { sourceId: source.id, identityKey: incomingKey } } });
+      if (!existing) {
+        if (!previous) {
+          const rows = await prisma.feedItem.findMany({ where: { sourceId: source.id }, select: { id: true, url: true, externalId: true } });
+          previous = new Map(rows.map(item => [item.id, { id: item.id, ...feedIdentity(item) }]));
         }
-      });
+        const candidates = [...previous.values()];
+        const exact = incoming.article ? candidates.filter(item => item.article === incoming.article) : [];
+        const matches = exact.length ? exact : candidates.filter(item =>
+          incoming.guid && item.guid === incoming.guid && (!item.article || !incoming.article));
+        if (matches.length > 1) {
+          unresolvedCount++;
+          continue;
+        }
+        if (matches.length) existing = await prisma.feedItem.findUniqueOrThrow({ where: { id: matches[0].id } });
+      }
+      // Keep the published link on a tracking-only recrawl, or when the
+      // source temporarily returns a landing page instead of the original.
+      const storedArticle = existing && articleUrlKey(existing.url);
+      const rawArticle = articleUrlKey(raw.url);
+      const originalUrl = existing && storedArticle && (!rawArticle || storedArticle === rawArticle) ? existing.url : raw.url.trim();
+      const externalId = raw.externalId?.trim() || raw.url;
+      const identityKey = buildFeedItemIdentityKey({ externalId, url: originalUrl });
+      const hash = contentHash([identityKey, title, content, sourcePublishedAt?.toISOString()]);
       if (existing) {
         const storedContent = existing.eventArchived ? content.slice(0, 200) : content;
         const contentChanged = !existing.eventArchived && (existing.title !== title || existing.content !== storedContent);
         const publishedAt = sourcePublishedAt ?? existing.publishedAt;
         const effectiveHash = contentHash([identityKey, title, content, publishedAt?.toISOString()]);
-        const needsUpdate = existing.identityKey !== identityKey
-          || existing.contentHash !== effectiveHash
-          || existing.url !== normalizedUrl
-          || existing.externalId !== (raw.externalId || raw.url)
+        const publicationChanged = existing.title !== title || existing.content !== storedContent
+          || existing.url !== originalUrl
+          || existing.itemKind !== raw.itemKind
           || existing.coverUrl !== coverUrl
           || existing.authorName !== authorName
           || existing.authorUrl !== authorUrl
           || existing.publishedAt?.getTime() !== publishedAt?.getTime();
 
-        if (needsUpdate) {
+        if (publicationChanged) {
           await prisma.$transaction(async tx => {
             await tx.feedItem.update({
               where: { id: existing.id },
               data: {
                 identityKey,
-                externalId: raw.externalId || raw.url,
+                externalId,
                 itemKind: raw.itemKind,
                 title,
                 content: storedContent,
-                url: normalizedUrl,
+                url: originalUrl,
                 authorName,
                 authorUrl,
                 coverUrl,
@@ -162,7 +187,7 @@ async function checkSource(
               await tx.analysis.updateMany({
                 where: { feedItemId: existing.id },
                 data: {
-                  status: 'pending', category: null, importance: 'low', visibility: 'public', confidence: 0,
+                  status: 'pending', category: null, importance: 'low', confidence: 0,
                   summary: null, reason: null, dedupKeywords: null, provider: null, model: null,
                   analyzedAt: null, error: null
                 }
@@ -171,7 +196,15 @@ async function checkSource(
             }
           });
           if (contentChanged) wakeAnalysisQueue(io);
+        } else if (existing.identityKey !== identityKey || existing.contentHash !== effectiveHash || existing.externalId !== externalId) {
+          // An identity-format migration or GUID drift is not a new source
+          // observation. Leave the publication, timestamps and analysis alone.
+          await prisma.feedItem.updateMany({
+            where: { id: existing.id, contentHash: existing.contentHash, updatedAt: existing.updatedAt },
+            data: { identityKey, externalId, contentHash: effectiveHash, updatedAt: existing.updatedAt }
+          });
         }
+        previous?.set(existing.id, { id: existing.id, ...feedIdentity({ externalId, url: originalUrl }) });
         continue;
       }
 
@@ -179,12 +212,12 @@ async function checkSource(
         const created = await tx.feedItem.create({
           data: {
             sourceId: source.id,
-            externalId: raw.externalId || raw.url,
+            externalId,
             itemKind: raw.itemKind,
             game: source.game,
             title,
             content,
-            url: normalizedUrl,
+            url: originalUrl,
             authorName,
             authorUrl,
             coverUrl,
@@ -200,9 +233,19 @@ async function checkSource(
         });
         await createAnalysisTaskIfAbsent(created.id, tx);
         return created;
+      }).catch(async (error: unknown) => {
+        // A second checker may have committed this same insert after our
+        // lookup. Only acknowledge the identical committed revision.
+        if (!error || typeof error !== 'object' || !('code' in error) || error.code !== 'P2002') throw error;
+        const winner = await prisma.feedItem.findUnique({ where: { sourceId_identityKey: { sourceId: source.id, identityKey } } });
+        if (winner?.contentHash !== hash) throw error;
+        previous?.set(winner.id, { id: winner.id, ...feedIdentity(winner) });
+        return null;
       });
 
+      if (!item) continue;
       sourceNewCount++;
+      previous?.set(item.id, { id: item.id, ...incoming });
       wakeAnalysisQueue(io);
 
       if (isSourceBackfill) continue;
@@ -229,6 +272,8 @@ async function checkSource(
         importance: 'pending'
       });
     }
+
+    if (unresolvedCount) throw new Error(`Cannot identify ${unresolvedCount} source entries unambiguously; other entries were processed`);
 
     // 获取 B站用户头像（如果还没有）
     if (source.type === 'bilibili_video' && source.uid && !source.avatar) {

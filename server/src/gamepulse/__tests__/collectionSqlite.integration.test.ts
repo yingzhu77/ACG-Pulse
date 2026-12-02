@@ -348,6 +348,79 @@ describe('real SQLite collection and analysis acceptance', () => {
     expect(mocks.providerInputs).toHaveLength(0);
   });
 
+  test('keeps the item, original link and known date when an RSS GUID and tracking parameters change', async () => {
+    const source = await createSource();
+    const before = rawItem({ externalId: 'old-GUID', url: 'http://www.example.test/article/42?b=2&utm_source=old&a=1',
+      title: '同源原文', content: '原始正文', publishedAt: publishedAt() });
+    const saved = await seedFeedItem({ ...before, publishedAt: publishedAt(), sourceId: source.id, game: source.game });
+    await prisma.feedItem.update({ where: { id: saved.id }, data: { identityKey: 'external:old-guid', isSourceBackfill: true } });
+    mocks.setAdapterItems([{ ...before, url: 'https://example.test/article/42?a=1&b=2&utm_source=new#comments',
+      externalId: 'new-GUID', content: '编辑后的正文', publishedAt: undefined }]);
+    expect(await runGamePulseCheck()).toMatchObject({ newItems: 0, failedSources: 0 });
+    expect(await prisma.feedItem.findUniqueOrThrow({ where: { id: saved.id } })).toMatchObject({
+      content: '编辑后的正文', url: before.url, externalId: 'new-GUID', publishedAt: before.publishedAt,
+      createdAt: saved.createdAt, isSourceBackfill: true
+    });
+    expect(await runGamePulseCheck()).toMatchObject({ newItems: 0, failedSources: 0 });
+    expect(await prisma.feedItem.count({ where: { sourceId: source.id } })).toBe(1);
+    expect(await prisma.analysisTask.count({ where: { feedItemId: saved.id } })).toBe(1);
+    expect(await prisma.notification.count()).toBe(0);
+  });
+
+  test('retains a mixed-case BV original across old uppercase keys without swallowing a distinct case-sensitive BVID', async () => {
+    const source = await createSource();
+    const original = 'https://www.bilibili.com/video/BV112wXzUEUX';
+    const first = rawItem({ externalId: original, url: original, title: '同标题', content: '第一份原文', publishedAt: publishedAt() });
+    const saved = await seedFeedItem({ ...first, publishedAt: publishedAt(), sourceId: source.id, game: source.game });
+    await prisma.feedItem.update({ where: { id: saved.id }, data: { identityKey: 'bilibili:BV112WXZUEUX' } });
+    const second = { ...first, externalId: 'BV112WXZUEUX', url: original.replace('2wXz', '2WXZ'), content: '另一份原文' };
+    mocks.setAdapterItems([second, { ...first, externalId: 'BV112wXzUEUX' }]);
+    expect(await runGamePulseCheck()).toMatchObject({ newItems: 1, failedSources: 0 });
+    expect(await runGamePulseCheck()).toMatchObject({ newItems: 0, failedSources: 0 });
+    expect(await prisma.feedItem.findUniqueOrThrow({ where: { id: saved.id } })).toMatchObject({ url: original, content: first.content });
+    expect(await prisma.feedItem.count({ where: { sourceId: source.id } })).toBe(2);
+  });
+
+  test('an identity-only migration preserves observation times, hidden state, analysis and queue', async () => {
+    const source = await createSource();
+    const item = rawItem({ externalId: '123', url: 'https://www.miyoushe.com/ys/article/123', title: '原文', content: '未改动的正文', publishedAt: publishedAt() });
+    const original = await seedFeedItem({ ...item, publishedAt: publishedAt(), sourceId: source.id, game: source.game });
+    const old = await prisma.feedItem.update({ where: { id: original.id }, data: {
+      identityKey: 'miyoushe:ys:123', contentHash: 'legacy-hash', authorName: source.name, hidden: true,
+      fetchedAt: new Date('2026-10-02T00:00:00Z'), updatedAt: new Date('2026-10-03T00:00:00Z'),
+      analysis: { create: { status: 'completed', visibility: 'muted', summary: '已处理' } }
+    } });
+    const before = await prisma.analysis.findUniqueOrThrow({ where: { feedItemId: old.id } });
+    mocks.setAdapterItems([{ ...item, externalId: item.url, publishedAt: undefined }]);
+    expect(await runGamePulseCheck()).toMatchObject({ newItems: 0, failedSources: 0 });
+    expect(await prisma.feedItem.findUniqueOrThrow({ where: { id: old.id } })).toMatchObject({
+      id: old.id, identityKey: 'v2:miyoushe:ys:123', hidden: true, fetchedAt: old.fetchedAt, updatedAt: old.updatedAt,
+      createdAt: old.createdAt, publishedAt: old.publishedAt, url: old.url
+    });
+    expect(await prisma.analysis.findUniqueOrThrow({ where: { feedItemId: old.id } })).toEqual(before);
+    expect(await prisma.analysisTask.count({ where: { feedItemId: old.id } })).toBe(0);
+    mocks.setAdapterItems([{ ...item, content: '真正的来源更正' }]);
+    await runGamePulseCheck();
+    expect(await prisma.feedItem.findUniqueOrThrow({ where: { id: old.id } })).toMatchObject({ hidden: true, content: '真正的来源更正' });
+    expect(await prisma.analysis.findUniqueOrThrow({ where: { feedItemId: old.id } })).toMatchObject({ status: 'pending', visibility: 'muted' });
+  });
+
+  test('distinguishes simultaneous articles sharing a GUID and refuses ambiguous homepage-only evidence', async () => {
+    const source = await createSource();
+    const first = rawItem({ externalId: 'reused', url: 'https://example.test/news/11', title: '每周公告', content: '本周公告', publishedAt: publishedAt() });
+    const second = { ...first, url: 'https://example.test/news/22' };
+    mocks.setAdapterItems([first, second]);
+    expect(await runGamePulseCheck()).toMatchObject({ newItems: 2, failedSources: 0 });
+    mocks.setAdapterItems([second, first]);
+    expect(await runGamePulseCheck()).toMatchObject({ newItems: 0, failedSources: 0 });
+    const third = { ...first, url: 'https://example.test/news/33' };
+    mocks.setAdapterItems([{ ...first, url: 'https://example.test/', content: '无法确认归属的更正' }, third]);
+    expect(await runGamePulseCheck()).toMatchObject({ newItems: 1, failedSources: 1 });
+    const persisted = await prisma.feedItem.findMany({ where: { sourceId: source.id }, orderBy: { url: 'asc' } });
+    expect(persisted.map(row => row.url)).toEqual([first.url, second.url, third.url]);
+    expect(persisted.every(row => row.content === first.content)).toBe(true);
+  });
+
   test('rolls back a new item when its analysis task cannot be written', async () => {
     const source = await createSource();
     const externalId = unique('external');

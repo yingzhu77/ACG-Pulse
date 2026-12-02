@@ -348,7 +348,7 @@ const GENERIC_KEYWORDS = new Set([
   '抽奖', '兑换', '礼包', '兑换码', '礼包码', '周边', '实物'
 ]);
 
-function areCategoriesCompatible(a: PublicFeedItem, b: PublicFeedItem): boolean {
+export function areCategoriesCompatible(a: PublicFeedItem, b: PublicFeedItem): boolean {
   const catA = a.analysis?.category;
   const catB = b.analysis?.category;
   if (!catA || !catB) return true;
