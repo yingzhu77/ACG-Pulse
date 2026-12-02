@@ -103,7 +103,7 @@ BILIBILI_DIRECT_API_FALLBACK=false
 
 #### B站采集路径
 
-- 主路径是 Compose 内置的 `rsshub` 服务，使用 `rsshub/Dockerfile` 构建并预装 Chromium；`RSSHUB_BASE_URLS` 默认自建实例优先，公共 `rsshub.app` 仅作最后回退。
+- 主路径是 Compose 内置的 `rsshub` 服务。`rsshub/Dockerfile` 固定官方 `chromium-bundled` 镜像摘要，用服务账户验证随镜像提供的浏览器可执行文件。升级 RSSHub 时一并更新摘要并运行 Compose 镜像构建。`RSSHUB_BASE_URLS` 默认自建实例优先，公共 `rsshub.app` 最后回退。
 - 应用容器默认不接收 `BILIBILI_COOKIE`。根目录 `.env` 中的 Cookie 由 `docker-compose.yml` 映射为 RSSHub 需要的 `BILIBILI_COOKIE_<uid>`；当前默认把同一登录 Cookie 映射到全部监控 UID。
 - `BILIBILI_DIRECT_API_FALLBACK` 默认 `false`。只有显式设为 `true`，或单个 Source 的 `config.directApiFallback=true`，应用才会绕过 RSSHub 直连 B站；Cookie 存在本身不会开启直连。
 - 后台预览接口默认超时 30s，可用 `SOURCE_PREVIEW_TIMEOUT_MS` 调整（最低 5s）；预览允许空 `game` 并以“通用”展示，创建/更新源仍要求非空。预览失败不代表采集失败，以实际 check 和源健康为准。
@@ -201,11 +201,11 @@ cat /tmp/app-build.rc
 
 ### 4. 备份并替换 app
 
-如果本轮修改了 `docker-compose.yml` 的 `rsshub` 服务、`rsshub/Dockerfile` 或根目录 `BILIBILI_COOKIE`，先重建 RSSHub，再替换 app。首次构建需要下载 Chromium，耗时和磁盘占用明显高于 app，不要在低内存服务器上与 app 并行构建。
+如果本轮修改了 `docker-compose.yml` 的 `rsshub` 服务、`rsshub/Dockerfile` 或根目录 `BILIBILI_COOKIE`，先更新 RSSHub，再替换 app。首次构建会拉取含 Chromium 的镜像，低内存服务器应与 app 串行构建。
 
 ```bash
 cd /opt/personal-hot-monitor
-docker compose up -d --force-recreate rsshub
+docker compose up -d --build --force-recreate rsshub
 bash scripts/pre-deploy-backup.sh
 docker compose up -d --no-deps app
 

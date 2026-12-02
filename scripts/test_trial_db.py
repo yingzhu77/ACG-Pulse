@@ -62,16 +62,17 @@ class TrialDBTest(unittest.TestCase):
 
     def command(self, *args, code=0):
         run = subprocess.run([sys.executable, str(SCRIPT), *map(str, args)],
-                             env=self.env, text=True, capture_output=True, timeout=15)
+                             env=self.env, encoding='utf-8', capture_output=True, timeout=15)
         self.assertEqual(run.returncode, code, run.stdout + run.stderr)
         self.assertNotIn(COOKIE, run.stdout + run.stderr)
         self.assertNotIn(KEY, run.stdout + run.stderr)
         return run
 
     def backup(self):
-        self.command('backup')
+        run = self.command('backup')
         files = sorted((self.trial / 'backups').glob('trial-*.db'))
         self.assertEqual(len(files), 1)
+        self.assertIn(str(files[0].resolve()), run.stdout)
         return files[0]
 
     def test_interrupted_publication_leaves_no_incomplete_backup(self):
@@ -116,6 +117,7 @@ class TrialDBTest(unittest.TestCase):
             self.assertEqual(issue['sources'][0]['url'], 'https://example.net/read?chapter=2')
 
     def test_isolated_restore_never_overwrites_target_or_accepts_bad_checksum(self):
+        self.env['PYTHONIOENCODING'] = 'cp1252:strict'
         snapshot = self.backup()
         target = self.directory / 'restore rehearsal.db'
         self.command('restore', snapshot, '--to', target)
@@ -127,7 +129,7 @@ class TrialDBTest(unittest.TestCase):
         self.command('restore', snapshot, '--to', self.db, code=1)
         digest_path = Path(str(snapshot) + '.sha256')
         digest_path.write_text('0' * 64 + '\n', encoding='ascii')
-        self.command('verify', snapshot, code=1)
+        self.assertIn('SHA-256 校验失败', self.command('verify', snapshot, code=1).stderr)
         self.command('restore', snapshot, code=1)
         self.assertFalse(list((self.trial / 'backups').glob('before-restore-*.db')))
 

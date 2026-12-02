@@ -68,7 +68,11 @@ jobs:
     needs: [server, client]
     steps:
       - uses: actions/checkout@v4
-      - run: docker compose build
+      - name: Build images and check RSSHub health
+        run: |
+          docker compose build
+          docker compose up -d --wait --wait-timeout 90 rsshub
+          docker compose down
         env:
           ADMIN_PASSWORD: ci-test-password-not-real
           ADMIN_JWT_SECRET: ci-test-secret-must-be-at-least-32-characters-long
