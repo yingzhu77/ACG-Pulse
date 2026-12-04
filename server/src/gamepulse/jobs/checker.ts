@@ -1,4 +1,5 @@
 import type { Server } from 'socket.io';
+import type { SourceHealthLog } from '@prisma/client';
 import { prisma } from '../../db.js';
 import { createAnalysisTaskIfAbsent, wakeAnalysisQueue } from '../ai/analysisQueue.js';
 import { getAdapter } from '../adapters/registry.js';
@@ -23,6 +24,8 @@ interface SourceCheckResult {
   newItems: number;
   failed: boolean;
 }
+
+type CheckCounts = Pick<SourceHealthLog, 'parsedCount' | 'newCount' | 'revisedCount' | 'isBackfill'>;
 
 // Clean up expired health logs
 async function cleanupExpiredHealthLogs(): Promise<number> {
@@ -97,7 +100,10 @@ async function checkSource(
   source: Awaited<ReturnType<typeof prisma.source.findMany>>[number],
   io?: Server
 ): Promise<SourceCheckResult> {
-  let sourceNewCount = 0;
+  const counts: CheckCounts = { parsedCount: null, newCount: null, revisedCount: null, isBackfill: null };
+  // A feed may contain several versions of one entry. Count the affected
+  // original once, only after the transaction that accepted it has committed.
+  const countedItems = new Set<string>();
   try {
     const adapter = getAdapter(source);
     const rawItems = await withTimeout(
@@ -106,7 +112,11 @@ async function checkSource(
       `Source check timeout after ${getSourceCheckTimeoutMs()}ms`
     );
     // The first non-empty successful harvest establishes the baseline for this source.
-    const isSourceBackfill = !source.firstIngestAt;
+    const isSourceBackfill = !source.firstIngestAt && rawItems.length > 0;
+    counts.parsedCount = rawItems.length;
+    counts.newCount = 0;
+    counts.revisedCount = 0;
+    counts.isBackfill = isSourceBackfill;
     // Exact current keys use the unique index. Only a miss needs historical
     // URL/GUID evidence; read lightweight identity columns once per source check.
     type StoredIdentity = { id: string; article: string | null; guid: string | null };
@@ -152,10 +162,11 @@ async function checkSource(
       const hash = contentHash([identityKey, title, content, sourcePublishedAt?.toISOString()]);
       if (existing) {
         const storedContent = existing.eventArchived ? content.slice(0, 200) : content;
-        const contentChanged = !existing.eventArchived && (existing.title !== title || existing.content !== storedContent);
+        const contentChanged = existing.title !== title || existing.content !== storedContent;
+        const shouldReanalyze = contentChanged && !existing.eventArchived;
         const publishedAt = sourcePublishedAt ?? existing.publishedAt;
         const effectiveHash = contentHash([identityKey, title, content, publishedAt?.toISOString()]);
-        const publicationChanged = existing.title !== title || existing.content !== storedContent
+        const publicationChanged = contentChanged
           || existing.url !== originalUrl
           || existing.itemKind !== raw.itemKind
           || existing.coverUrl !== coverUrl
@@ -183,7 +194,7 @@ async function checkSource(
                 fetchedAt: new Date()
               }
             });
-            if (contentChanged) {
+            if (shouldReanalyze) {
               await tx.analysis.updateMany({
                 where: { feedItemId: existing.id },
                 data: {
@@ -195,7 +206,11 @@ async function checkSource(
               await createAnalysisTaskIfAbsent(existing.id, tx);
             }
           });
-          if (contentChanged) wakeAnalysisQueue(io);
+          if (contentChanged && !countedItems.has(existing.id)) {
+            countedItems.add(existing.id);
+            counts.revisedCount++;
+          }
+          if (shouldReanalyze) wakeAnalysisQueue(io);
         } else if (existing.identityKey !== identityKey || existing.contentHash !== effectiveHash || existing.externalId !== externalId) {
           // An identity-format migration or GUID drift is not a new source
           // observation. Leave the publication, timestamps and analysis alone.
@@ -244,7 +259,8 @@ async function checkSource(
       });
 
       if (!item) continue;
-      sourceNewCount++;
+      countedItems.add(item.id);
+      counts.newCount++;
       previous?.set(item.id, { id: item.id, ...incoming });
       wakeAnalysisQueue(io);
 
@@ -291,34 +307,36 @@ async function checkSource(
       }
     }
 
+    const checkedAt = new Date();
     await prisma.source.update({
       where: { id: source.id },
       data: {
         healthStatus: 'healthy',
-        ...(isSourceBackfill && rawItems.length > 0 ? { firstIngestAt: new Date() } : {}),
-        lastSuccessAt: new Date(),
-        lastCheckedAt: new Date(),
+        ...(isSourceBackfill ? { firstIngestAt: checkedAt } : {}),
+        lastSuccessAt: checkedAt,
+        lastCheckedAt: checkedAt,
         lastError: null
       }
     });
 
-    await writeSourceHealthLog(source.id, 'healthy');
+    await writeSourceHealthLog(source.id, 'healthy', checkedAt, counts);
 
-    return { newItems: sourceNewCount, failed: false };
+    return { newItems: counts.newCount, failed: false };
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Unknown source error';
     const healthStatus = shouldMarkSourceDegraded(source.lastSuccessAt) ? 'degraded' : 'failed';
 
+    const checkedAt = new Date();
     await prisma.source.update({
       where: { id: source.id },
       data: {
         healthStatus,
-        lastCheckedAt: new Date(),
+        lastCheckedAt: checkedAt,
         lastError: message.slice(0, 500)
       }
     });
 
-    await writeSourceHealthLog(source.id, healthStatus, message.slice(0, 500));
+    await writeSourceHealthLog(source.id, healthStatus, checkedAt, counts, message.slice(0, 500));
     io?.emit('source:error', {
       sourceId: source.id,
       sourceName: source.name,
@@ -326,18 +344,20 @@ async function checkSource(
       error: message
     });
     console.error(`[GamePulse] source failed: ${source.name}`, error);
-    return { newItems: sourceNewCount, failed: true };
+    return { newItems: counts.newCount ?? 0, failed: true };
   }
 }
 
 async function writeSourceHealthLog(
   sourceId: string,
   status: 'healthy' | 'degraded' | 'failed',
+  checkedAt: Date,
+  counts: CheckCounts,
   error?: string
 ): Promise<void> {
   try {
     await prisma.sourceHealthLog.create({
-      data: { sourceId, status, error }
+      data: { sourceId, status, error, checkedAt, ...counts }
     });
   } catch (err) {
     warnHealthLogUnavailable(err);

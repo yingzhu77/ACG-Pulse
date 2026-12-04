@@ -21,7 +21,7 @@ vi.mock('../../db.js', async () => {
 });
 
 import { prisma } from '../../db.js';
-import { archiveFeedOverflow, eventProjection, splitEventItem, syncEvents } from '../services/events.js';
+import { archiveFeedOverflow, eventProjection, isEventRoundup, splitEventItem, syncEvents } from '../services/events.js';
 import { aggregateFeedItemsToStories } from '../storyAggregation.js';
 import { buildFeedItemIdentityKey } from '../itemIdentity.js';
 import storiesRouter from '../routes/stories.js';
@@ -352,6 +352,64 @@ describe('persistent events and archive', () => {
     await prisma.feedItem.updateMany({ where: { id: { in: [first.id, otherUrl.id] } }, data: { identityKey } });
     await syncEvents();
     expect((await prisma.feedItem.findUniqueOrThrow({ where: { id: otherUrl.id } })).eventId).toBe(id);
+  });
+
+  it('keeps news roundups out of a named release while preserving exact copies of the digest', async () => {
+    const preview = await add({ n: 'roundup-preview', title: '「边境巡航」3.1 版本前瞻', hour: 2600 });
+    await syncEvents();
+    const id = (await prisma.feedItem.findUniqueOrThrow({ where: { id: preview.id } })).eventId!;
+    const digest = await add({ n: 'roundup-report', title: '本周游戏资讯汇总｜「边境巡航」3.1 版本正式上线、配乐会与画展',
+      source: secondSourceId, hour: 2601 });
+    const copy = await add({ n: 'roundup-copy', title: '本周新闻回顾', url: digest.url + '?utm_source=copy', hour: 2602 });
+    const launch = await add({ n: 'roundup-launch', title: '「边境巡航」3.1 版本正式上线', hour: 2603 });
+    await syncEvents();
+    const digestId = (await prisma.feedItem.findUniqueOrThrow({ where: { id: digest.id } })).eventId!;
+    expect(digestId).not.toBe(id);
+    expect(await prisma.feedItem.findUniqueOrThrow({ where: { id: copy.id } })).toMatchObject({ eventId: digestId, eventProgress: false });
+    expect(await prisma.feedItem.findUniqueOrThrow({ where: { id: launch.id } })).toMatchObject({ eventId: id, eventProgress: true });
+    expect((await eventProjection(id))?.progress.map(item => item.id)).toEqual([launch.id]);
+  });
+
+  it('uses official publication times and identical named character trailers to resolve category drift', async () => {
+    const outlet = await prisma.source.create({ data: { name: '港区官方视频', game, type: 'rss', isOfficial: true } });
+    const title = '角色预告-「云帆：第一阵晨风」';
+    const first = await add({ n: 'character-premiere', title, hour: 2700, category: 'pv' });
+    const mirror = await add({ n: 'character-mirror', title, hour: 2700.25, source: outlet.id, category: 'character' });
+    await prisma.feedItem.update({ where: { id: mirror.id }, data: { createdAt: at(2772) } });
+    await syncEvents();
+    const unofficial = await add({ n: 'character-unofficial', title, hour: 2700.5, source: secondSourceId, category: 'character' });
+    const late = await add({ n: 'character-late', title, hour: 2706, source: outlet.id, category: 'character' });
+    const other = await add({ n: 'character-another', title: '角色预告-「云帆：风暴之后」', hour: 2700.4, source: outlet.id, category: 'character' });
+    await syncEvents();
+    const id = (await prisma.feedItem.findUniqueOrThrow({ where: { id: first.id } })).eventId!;
+    expect(await prisma.feedItem.findUniqueOrThrow({ where: { id: mirror.id } })).toMatchObject({ eventId: id, eventProgress: false });
+    for (const item of [unofficial, late, other]) {
+      expect((await prisma.feedItem.findUniqueOrThrow({ where: { id: item.id } })).eventId).not.toBe(id);
+    }
+  });
+
+  it('links an official program recap only to the same named version, without treating a recap as new progress', async () => {
+    const title = 'V9.8「山间邮局」特别节目丨内容回顾';
+    const recap = await add({ n: 'broadcast-recap', title, hour: 2900 });
+    const launch = await add({ n: 'broadcast-launch', title: '「山间邮局」9.8版本更新公告', hour: 2980 });
+    const duplicate = await add({ n: 'broadcast-repeat', title, hour: 2990 });
+    const noVersion = await add({ n: 'broadcast-missing-version', title: '「山间邮局」更新说明', hour: 2994 });
+    const otherVersion = await add({ n: 'broadcast-other-version', title: '「山间邮局」9.9版本更新公告', hour: 2995 });
+    const unofficial = await add({ n: 'broadcast-fan', title: '「山间邮局」9.8版本预下载', source: secondSourceId, hour: 2996 });
+    await syncEvents();
+    const id = (await prisma.feedItem.findUniqueOrThrow({ where: { id: recap.id } })).eventId!;
+    expect(await prisma.feedItem.findUniqueOrThrow({ where: { id: duplicate.id } })).toMatchObject({ eventId: id, eventProgress: false });
+    expect((await eventProjection(id))?.progress.map(item => item.id)).toEqual([launch.id]);
+    for (const item of [noVersion, otherVersion, unofficial]) {
+      expect((await prisma.feedItem.findUniqueOrThrow({ where: { id: item.id } })).eventId).not.toBe(id);
+    }
+  });
+
+  it('distinguishes brief showcase recaps from a single title or version overview', () => {
+    expect(isEventRoundup({ title: '15分钟带你看完春季游戏展示会' })).toBe(true);
+    expect(isEventRoundup({ title: '8分钟速览夏季 State of Play 发布会' })).toBe(true);
+    expect(isEventRoundup({ title: '「山间邮局」9.8版本活动一览' })).toBe(false);
+    expect(isEventRoundup({ title: '10分钟看完《晨风信号》角色预告 | 游戏展示会' })).toBe(false);
   });
 
 });

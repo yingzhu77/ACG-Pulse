@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { Prisma } from '@prisma/client';
+import type { FeedItem, Prisma } from '@prisma/client';
 import { prisma } from '../../db.js';
 import { feedIdentity } from '../itemIdentity.js';
 import {
@@ -51,12 +51,14 @@ function sameArticle(a: PublicFeedItem, b: PublicFeedItem): boolean {
 }
 
 const LIFECYCLE_CATEGORY = new Set(['version', 'announcement', 'event', 'other']);
+const PREVIEW_STAGE = /前瞻|预告|预览|先导|直播|preview/i;
+const PROGRAM_RECAP = /特别节目[\s丨|:：·—-]*(?:内容|情报|要点)?回顾/;
 const CAMPAIGN_STAGE = [
   /延期|推迟|取消|顺延|调整.{0,5}时间|更正|勘误/,
   /预下载|预载/,
   /热修|紧急修复|补偿|恢复更新|故障修复/,
   /更新说明|维护公告|正式上线|正式开启|更新公告|更新内容|patch notes|release notes/i,
-  /前瞻|预告|预览|先导|直播|preview/i,
+  PREVIEW_STAGE,
   /活动一览|活动说明|活动介绍|活动指南|玩法说明|版本介绍|版本指南|guide/i,
   /结束|结束提醒|关闭/,
   /版本.{0,24}(?:PV|宣传片)|(?:PV|宣传片).{0,24}版本/i
@@ -124,6 +126,7 @@ function campaignStage(item: PublicFeedItem): number {
   if (isOfficialVersionPV(item)) return CAMPAIGN_STAGE.length - 1;
   // Character/fan PV cannot gain a lifecycle stage just by carrying the version number.
   if (VERSION_PV_TITLE.test(item.title) || item.analysis?.category === 'pv') return -1;
+  if (PROGRAM_RECAP.test(item.title)) return CAMPAIGN_STAGE.indexOf(PREVIEW_STAGE);
   return CAMPAIGN_STAGE.findIndex(pattern => pattern.test(item.title));
 }
 
@@ -143,6 +146,9 @@ export function matchEventCampaign(a: PublicFeedItem, b: PublicFeedItem): boolea
   if (conflict(am.versions, bm.versions) || conflict(am.names, bm.names)) return false;
   const sharedName = am.names.size > 0 && bm.names.size > 0;
   const sharedVersion = am.versions.size > 0 && bm.versions.size > 0;
+  if (PROGRAM_RECAP.test(a.title) || PROGRAM_RECAP.test(b.title)) {
+    return sharedName && sharedVersion && [a, b].every(item => item.source.isOfficial && item.itemKind === 'official_post');
+  }
   const aVersionPv = isOfficialVersionPV(a);
   const bVersionPv = isOfficialVersionPV(b);
   if (aVersionPv || bVersionPv) {
@@ -153,6 +159,14 @@ export function matchEventCampaign(a: PublicFeedItem, b: PublicFeedItem): boolea
   }
   return sharedName || (sharedVersion && !am.names.size && !bm.names.size
     && EXPLICIT_VERSION_HEADLINE.test(a.title) && EXPLICIT_VERSION_HEADLINE.test(b.title));
+}
+
+function simultaneouslyPublishedCharacterPreview(a: PublicFeedItem, b: PublicFeedItem): boolean {
+  const categories = [a.analysis?.category, b.analysis?.category];
+  if (!categories.includes('pv') || !categories.includes('character')) return false;
+  if (!a.publishedAt || !b.publishedAt || Math.abs(itemTime(a) - itemTime(b)) > HOUR) return false;
+  return [a, b].every(item => item.source.isOfficial && item.itemKind === 'official_post'
+    && /(?:角色|干员|人物)(?:预告|演示|PV|宣传片)/i.test(item.title) && headlineEvidence(item).names.size > 0);
 }
 
 function eventMatch(a: PublicFeedItem, b: PublicFeedItem): 0 | 1 | 2 {
@@ -166,7 +180,7 @@ function eventMatch(a: PublicFeedItem, b: PublicFeedItem): 0 | 1 | 2 {
   if (a.sourceId === b.sourceId || timeGap > 48 * HOUR || a.itemKind !== b.itemKind) return 0;
   const compatible = areCategoriesCompatible(a, b);
   // Two official publications can classify the same notice as either an event or a version update.
-  if (!compatible && !(isLifecycle(a) && isLifecycle(b))) return 0;
+  if (!compatible && !(isLifecycle(a) && isLifecycle(b)) && !simultaneouslyPublishedCharacterPreview(a, b)) return 0;
   const markers = headlineEvidence(a);
   const otherMarkers = headlineEvidence(b);
   if (conflict(markers.versions, otherMarkers.versions) || conflict(markers.names, otherMarkers.names)) return 0;
@@ -277,7 +291,7 @@ export function isMaterialEventProgress(
   if (existing.some(row => sameArticle(row.item, item))) return false;
   const stage = campaignStage(item);
   const published = item.publishedAt;
-  if (!item.source.isOfficial || !published || stage < 0) return false;
+  if (!item.source.isOfficial || !published || stage < 0 || PROGRAM_RECAP.test(item.title)) return false;
   const related = existing.filter(row => matchEventCampaign(row.item, item));
   if (!related.length) return false;
   if (existing.some(row => row.progress && row.item.publishedAt && row.item.publishedAt >= published)) return false;
@@ -311,11 +325,86 @@ async function addAliases(
   if (conflicts.length) await tx.eventAlias.updateMany({ where: { id: { in: conflicts } }, data: { eventId: null } });
 }
 
+const knownEventVisibility = {
+  hidden: false,
+  OR: [{ analysis: null }, { analysis: { is: { visibility: { in: ['public', 'muted'] } } } }]
+} satisfies Prisma.FeedItemWhereInput;
+
+type CandidateQuery = Pick<FeedItem, 'game' | 'url' | 'identityKey' | 'publishedAt' | 'createdAt'>;
+
+/** Used by the ingest synchronizer and the isolated one-query evaluation replay. */
+export async function loadEventCandidates(tx: Prisma.TransactionClient, incoming: CandidateQuery[]) {
+  const times = incoming.map(itemTime);
+  const earliest = new Date(Math.min(...times) - MATCH_HORIZON);
+  const latest = new Date(Math.max(...times) + MATCH_HORIZON);
+  const identityKeys = [...new Set(incoming.flatMap(item => item.identityKey ? [item.identityKey] : []))];
+  const existing = await tx.feedItem.findMany({
+    where: {
+      ...knownEventVisibility,
+      eventId: { not: null },
+      game: { in: [...new Set(incoming.map(item => item.game))] },
+      AND: [{ OR: [
+        { publishedAt: { gte: earliest, lte: latest } },
+        { publishedAt: null, createdAt: { gte: earliest, lte: latest } },
+        { url: { in: [...new Set(incoming.map(item => item.url))] } },
+        { identityKey: { in: identityKeys } }
+      ] }]
+    },
+    include: { ...eventItemInclude, event: { select: { createdAt: true } } },
+    orderBy: [{ createdAt: 'asc' }, { publishedAt: 'asc' }, { id: 'asc' }]
+  });
+  const candidates: Candidate[] = existing.map(row => ({
+    item: toEventEvidenceItem(row), eventId: row.eventId!, progress: row.eventProgress, split: row.eventSplit,
+    isAnchor: row.createdAt.getTime() === row.event?.createdAt.getTime()
+  }));
+  const byId = new Map<string, Candidate[]>();
+  for (const candidate of candidates) {
+    const event = byId.get(candidate.eventId) || [];
+    event.push(candidate);
+    byId.set(candidate.eventId, event);
+  }
+  return byId;
+}
+
+// A multi-topic digest may mention a launch without being a report of that launch.
+// Keep single-version guides and event overviews eligible for lifecycle matching.
+export function isEventRoundup(item: Pick<PublicFeedItem, 'title'>): boolean {
+  if (/\d+\s*分钟(?:带你)?(?:看完|速览|回顾)[^《「]{0,40}(?:游戏展示会|游戏展|直面会|游戏发布会|State\s+of\s+Play|Games?\s+Showcase)/i.test(item.title)) return true;
+  return /(?:新闻|资讯|热点|要闻)(?:周报|日报|月报|速览|汇总|盘点|合辑|合集|一览)|(?:一周|本周|本月|今日|每日|每周)(?:游戏|行业|ACG)?(?:新闻|要闻|热点|资讯)(?:回顾|精选|简报)|多款游戏(?:动态|资讯|更新)(?:汇总|一览)|本周.{0,6}大事记/i.test(item.title);
+}
+
+export function decideEvent(item: PublicFeedItem, eventSplit: boolean, byId: Map<string, Candidate[]>) {
+  const matches = new Map<string, number>();
+  const roundup = isEventRoundup(item);
+  if (!eventSplit) {
+    for (const [id, members] of byId) {
+      // Exact matches may use any report, but fuzzy links need the original
+      // representative; this prevents multi-hop drift across events.
+      const exact = members.some(member => member.item.game === item.game && sameArticle(member.item, item));
+      if (exact) { matches.set(id, 3); continue; }
+      const anchor = members.find(member => member.isAnchor);
+      if (!anchor || roundup || isEventRoundup(anchor.item)) continue;
+      const rank = eventMatch(anchor.item, item);
+      if (!rank) continue;
+      // Even when a different outlet supplied the anchor, an incoming post cannot
+      // collapse two separate articles from its own outlet on a shared title alone.
+      if (members.some(member => member.item.sourceId === item.sourceId
+        && !matchEventCampaign(member.item, item))) continue;
+      matches.set(id, rank);
+    }
+  }
+  const topRank = Math.max(0, ...matches.values());
+  const leaders = [...matches].filter(([, rank]) => rank === topRank);
+  const leader = leaders.length === 1 ? leaders[0][0] : null;
+  // A manually split group can veto an ambiguous suggestion. Only its actual
+  // article identity authorizes attaching a copy to it.
+  const matchedId = leader && (topRank === 3 || !byId.get(leader)?.some(member => member.split)) ? leader : null;
+  const group = matchedId ? byId.get(matchedId)! : [];
+  const eventProgress = isMaterialEventProgress(item, group);
+  return { matchedId, eventProgress, matches, leaders };
+}
+
 async function synchronize(): Promise<void> {
-  const knownEventVisibility = {
-    hidden: false,
-    OR: [{ analysis: null }, { analysis: { is: { visibility: { in: ['public', 'muted'] } } } }]
-  } satisfies Prisma.FeedItemWhereInput;
   const pendingWhere = { ...knownEventVisibility, eventId: null, eventArchived: false } satisfies Prisma.FeedItemWhereInput;
   while (await prisma.feedItem.findFirst({ where: pendingWhere, select: { id: true } })) {
     // Persist against the entire active feed, never for an individual search or filter.
@@ -328,64 +417,12 @@ async function synchronize(): Promise<void> {
         orderBy: [{ createdAt: 'asc' }, { publishedAt: 'asc' }, { id: 'asc' }]
       });
       if (!incoming.length) return 0;
-      const times = incoming.map(itemTime);
-      const earliest = new Date(Math.min(...times) - MATCH_HORIZON);
-      const latest = new Date(Math.max(...times) + MATCH_HORIZON);
-      const identityKeys = [...new Set(incoming.flatMap(item => item.identityKey ? [item.identityKey] : []))];
-      const existing = await tx.feedItem.findMany({
-        where: {
-          ...knownEventVisibility,
-          eventId: { not: null },
-          game: { in: [...new Set(incoming.map(item => item.game))] },
-          AND: [{ OR: [
-            { publishedAt: { gte: earliest, lte: latest } },
-            { publishedAt: null, createdAt: { gte: earliest, lte: latest } },
-            { url: { in: [...new Set(incoming.map(item => item.url))] } },
-            { identityKey: { in: identityKeys } }
-          ] }]
-        },
-        include: { ...eventItemInclude, event: { select: { createdAt: true } } },
-        orderBy: [{ createdAt: 'asc' }, { publishedAt: 'asc' }, { id: 'asc' }]
-      });
-      const candidates: Candidate[] = existing.map(row => ({
-        item: toEventEvidenceItem(row), eventId: row.eventId!, progress: row.eventProgress, split: row.eventSplit,
-        isAnchor: row.createdAt.getTime() === row.event?.createdAt.getTime()
-      }));
-      const byId = new Map<string, Candidate[]>();
-      for (const candidate of candidates) {
-        const event = byId.get(candidate.eventId) || [];
-        event.push(candidate);
-        byId.set(candidate.eventId, event);
-      }
+      const byId = await loadEventCandidates(tx, incoming);
       for (const row of incoming) {
         const item = toEventEvidenceItem(row);
-        const matches = new Map<string, number>();
-        if (!row.eventSplit) {
-          for (const [id, members] of byId) {
-            // Exact matches may use any report, but fuzzy links need the original
-            // representative; this prevents multi-hop drift across events.
-            const exact = members.some(member => member.item.game === item.game && sameArticle(member.item, item));
-            if (exact) { matches.set(id, 3); continue; }
-            const anchor = members.find(member => member.isAnchor);
-            if (!anchor) continue;
-            const rank = eventMatch(anchor.item, item);
-            if (!rank) continue;
-            // Even when a different outlet supplied the anchor, an incoming post cannot
-            // collapse two separate articles from its own outlet on a shared title alone.
-            if (members.some(member => member.item.sourceId === item.sourceId
-              && !matchEventCampaign(member.item, item))) continue;
-            matches.set(id, rank);
-          }
-        }
-        const topRank = Math.max(0, ...matches.values());
-        const leaders = [...matches].filter(([, rank]) => rank === topRank);
-        const leader = leaders.length === 1 ? leaders[0][0] : null;
-        // A manually split group can veto an ambiguous suggestion. Only its actual
-        // article identity authorizes attaching a copy to it.
-        const matchedId = leader && (topRank === 3 || !byId.get(leader)?.some(member => member.split)) ? leader : null;
+        const { matchedId, eventProgress } = decideEvent(item, row.eventSplit, byId);
         const eventId = matchedId || `evt_${randomUUID()}`;
         const group = byId.get(eventId) || [];
-        const eventProgress = isMaterialEventProgress(item, group);
         if (!matchedId) await tx.event.create({ data: { id: eventId, game: row.game, createdAt: row.createdAt } });
         const attached = await tx.feedItem.updateMany({
           where: { id: row.id, eventId: null },

@@ -122,6 +122,50 @@ export const SourceConfigSchema = z.object({
   }, 'urlPattern must be a valid regular expression').optional()
 }).passthrough();
 
+// RSSHub and Bilibili both pass their feeds through the RSS adapter.
+const rssKeys = ['fetchTimeoutMs', 'authorUrl'];
+const rssHubKeys = [...rssKeys, 'route', 'routeFallbacks', 'rssHubBaseUrls'];
+const adapterKeys: Record<z.infer<typeof SourceTypeEnum>, string[]> = {
+  rss: rssKeys,
+  rsshub: rssHubKeys,
+  bilibili_video: [...rssHubKeys, 'rssHubRoutes', 'directApiFallback', 'includeDynamic'],
+  official_site: ['articleSelector', 'titleSelector', 'linkSelector', 'dateSelector', 'urlPattern', 'authorUrl'],
+  trend: []
+};
+
+interface ConfigDraft { type: string; config: string | null }
+
+function configObject(raw: string | null): Record<string, unknown> | null {
+  if (!raw) return null;
+  try {
+    const value = JSON.parse(raw);
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Old sources stay editable. Only a newly introduced incompatibility blocks a write. */
+export function sourceConfigWarnings(draft: ConfigDraft, previous?: ConfigDraft): string[] {
+  if (!draft.config) return [];
+  const type = SourceTypeEnum.safeParse(draft.type);
+  if (!type.success) return ['来源类型无法识别'];
+  const config = configObject(draft.config);
+  if (!config) return ['采集配置应为有效的 JSON 对象'];
+  const oldConfig = previous?.type === draft.type ? configObject(previous.config) : null;
+  const supported = new Set(['itemKind', 'tags', ...adapterKeys[type.data]]);
+  const warnings: string[] = [];
+  for (const key of Object.keys(config)) {
+    if (supported.has(key)) continue;
+    if (oldConfig && Object.hasOwn(oldConfig, key) && JSON.stringify(oldConfig[key]) === JSON.stringify(config[key])) continue;
+    const label = /^[a-zA-Z_][\w.-]{0,48}$/.test(key) ? key : '（字段名异常）';
+    warnings.push(Object.hasOwn(SourceConfigSchema.shape, key)
+      ? `${draft.type} 不支持配置字段 ${label}`
+      : `未知配置字段 ${label}，请检查拼写`);
+  }
+  return warnings;
+}
+
 // --- Admin: Source CRUD ---
 
 export const CreateSourceSchema = z.object({

@@ -4,7 +4,7 @@ import type { ReactNode } from 'react';
 import { ApiError, publicApi } from '../services/api';
 import type { EditionEntry, EditionIndex, EditionResponse, FeedItem } from '../services/api';
 import { editionPath, eventPath, eventReturnLabel, followInApp, originalUrl } from '../lib/readingNavigation';
-import { distinctImpact } from '../lib/readingCopy';
+import { readingCopy } from '../../../server/src/shared/readingCopy';
 import { eventReadState, isReadStateKey } from '../lib/eventReadState';
 import { usePageTitle } from '../hooks/useReadingHistory';
 
@@ -63,19 +63,11 @@ function RequestNotice({ children, retry }: { children: ReactNode; retry?: () =>
   </div>;
 }
 
-const summaryLabels: Record<EditionEntry['editorial']['summaryStatus'], string> = {
-  available: '暂无摘要，请查看原文。',
-  insufficient: '来源材料不足，请查看原文。',
-  failed: '分析未能完成，请查看原文。',
-  pending: '分析处理中，请查看原文。',
-  unavailable: '未启用模型分析，请查看原文。'
-};
-
 function EntryCard({ story, navigate, read, bookmarks }: { story: EditionEntry; navigate: Navigate; read?: boolean; bookmarks: Bookmarks }) {
   const { editorial } = story;
   const source = story.sources[0];
   const saved = bookmarks.isFavorite(story.id);
-  const impact = editorial.summaryStatus === 'available' ? distinctImpact(editorial.impact, story.summary, story.canonicalTitle) : null;
+  const { text, hasSummary, impact } = readingCopy(story);
   return (
     <article className="reading-entry">
       <div className="reading-kicker">
@@ -90,9 +82,7 @@ function EntryCard({ story, navigate, read, bookmarks }: { story: EditionEntry; 
         </span>
       </div>
       <h3><ReadingLink to={eventPath(story.id)} navigate={navigate} className="reading-title-link">{story.canonicalTitle}</ReadingLink></h3>
-      <p className={editorial.summaryStatus === 'available' ? undefined : 'reading-summary-note'}>
-        {editorial.summaryStatus === 'available' && story.summary ? story.summary : summaryLabels[editorial.summaryStatus]}
-      </p>
+      <p className={hasSummary ? undefined : 'reading-summary-note'}>{text}</p>
       {impact && <p className="reading-impact"><b>为什么重要</b>{impact}</p>}
       <div className="reading-card-actions">
         <details className="reading-minor-details">

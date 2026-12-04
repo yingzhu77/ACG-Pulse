@@ -883,6 +883,27 @@ html:has(.admin-drawer[aria-modal="true"]:not([inert])) { overflow: hidden; }
   font-weight: 700;
 }
 
+.source-config {
+  margin-bottom: 12px;
+  color: var(--text-soft);
+  font-size: 13px;
+}
+
+.source-config summary {
+  cursor: pointer;
+}
+
+.source-config textarea.admin-input {
+  margin-top: 8px;
+  height: auto;
+  padding: 8px;
+  resize: vertical;
+  color: var(--text-main);
+  background: var(--panel-soft);
+  border-color: var(--stroke);
+  font-family: monospace;
+}
+
 .source-form-actions {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
@@ -1027,10 +1048,17 @@ html:has(.admin-drawer[aria-modal="true"]:not([inert])) { overflow: hidden; }
 
 .source-admin-row em {
   grid-column: 1 / -1;
+  overflow-wrap: anywhere;
   color: #f87171;
 }
 
+.source-admin-row .empty-check {
+  color: var(--text-strong);
+  font-weight: 700;
+}
+
 .source-admin-row button {
+  align-self: center;
   min-height: 34px;
   border: 1px solid var(--stroke);
   border-radius: 6px;

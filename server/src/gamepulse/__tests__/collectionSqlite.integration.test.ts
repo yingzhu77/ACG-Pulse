@@ -1,6 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
+import { once } from 'node:events';
+import type { AddressInfo } from 'node:net';
 import path from 'node:path';
+import express from 'express';
+import { Server } from 'socket.io';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest';
 
 interface MockRawItem {
@@ -125,6 +129,10 @@ import { prisma } from '../../db.js';
 import { clearRetryTimerForTest, createAnalysisTaskIfAbsent, processAnalysisQueue, retryAnalysisTask } from '../ai/analysisQueue.js';
 import { getStalenessInfo, recordCommunitySourceResults } from '../db/communityDb.js';
 import { runGamePulseCheck } from '../jobs/checker.js';
+import { listAdminSources } from '../services/sourceChecks.js';
+import { createAdminRouter } from '../routes/admin.js';
+import statsRouter from '../routes/stats.js';
+import { createAdminToken } from '../auth.js';
 import { buildFeedItemIdentityKey } from '../itemIdentity.js';
 import { contentHash } from '../utils.js';
 
@@ -291,10 +299,133 @@ describe('real SQLite collection and analysis acceptance', () => {
     }
   });
 
+  test('admin source list distinguishes missing history, older unknown totals and missing latest writes', async () => {
+    const one = await createSource();
+    const two = await createSource();
+    const checkedAt = new Date('2026-11-01T01:00:00Z');
+    await prisma.sourceHealthLog.create({ data: { sourceId: one.id, status: 'healthy', checkedAt } });
+    const sources = await listAdminSources();
+    expect(sources.find(row => row.id === one.id)).toMatchObject({
+      _count: { feedItems: 0 },
+      latestCheck: { checkedAt, status: 'healthy', parsedCount: null, newCount: null, revisedCount: null, isBackfill: null }
+    });
+    expect(sources.find(row => row.id === two.id)?.latestCheck).toBeNull();
+    await prisma.sourceHealthLog.create({ data: { sourceId: two.id, status: 'healthy', checkedAt, parsedCount: 20, newCount: 20, revisedCount: 0, isBackfill: true } });
+    await prisma.sourceHealthLog.create({ data: { sourceId: two.id, status: 'degraded', checkedAt, parsedCount: 3, newCount: 1, revisedCount: 0, isBackfill: false } });
+    await prisma.source.update({ where: { id: one.id }, data: { lastCheckedAt: new Date('2026-11-01T01:30:00Z') } });
+    const updated = await listAdminSources();
+    expect(updated.find(row => row.id === one.id)?.latestCheck).toBeNull();
+    expect(updated.find(row => row.id === two.id)?.latestCheck).toEqual({
+      checkedAt, status: 'degraded', parsedCount: 3, newCount: 1, revisedCount: 0, isBackfill: false
+    });
+  });
+
+  test('only authenticated admin source responses expose the latest collection counts', async () => {
+    const source = await createSource();
+    await runGamePulseCheck();
+    const app = express();
+    app.use('/api/public', statsRouter);
+    app.use('/api/admin', createAdminRouter(new Server()));
+    const server = app.listen(0, '127.0.0.1');
+    vi.stubEnv('ADMIN_JWT_SECRET', randomUUID());
+    try {
+      await once(server, 'listening');
+      const base = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
+      const admin = base + '/api/admin/sources';
+      expect((await fetch(admin)).status).toBe(401);
+      const response = await fetch(admin, { headers: { Authorization: 'Bearer ' + createAdminToken() } });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject([{
+        id: source.id, _count: { feedItems: 0 },
+        latestCheck: { status: 'healthy', parsedCount: 0, newCount: 0, revisedCount: 0, isBackfill: false }
+      }]);
+      const history = await fetch(base + '/api/public/source-health-history');
+      expect(history.status).toBe(200);
+      const { recentLogs } = await history.json();
+      expect(Object.keys(recentLogs[0]).sort()).toEqual(['checkedAt', 'error', 'id', 'source', 'sourceId', 'status']);
+    } finally {
+      vi.unstubAllEnvs();
+      server.closeAllConnections();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+
+  test('preview and save reject incompatible fields but legacy settings can be retained or corrected', async () => {
+    const app = express();
+    app.use(express.json());
+    app.use('/api/admin', createAdminRouter(new Server()));
+    const server = app.listen(0, '127.0.0.1');
+    vi.stubEnv('ADMIN_JWT_SECRET', randomUUID());
+    try {
+      await once(server, 'listening');
+      const url = 'http://127.0.0.1:' + (server.address() as AddressInfo).port + '/api/admin/sources';
+      const headers = { Authorization: 'Bearer ' + createAdminToken(), 'Content-Type': 'application/json' };
+      const send = (path: string, data: unknown, method = 'POST') =>
+        fetch(url + path, { method, headers, body: JSON.stringify(data) });
+      const draft = { name: '官网', game: '示例', type: 'official_site', url: 'https://example.test/news' };
+      const typo = { articleSelecor: 'private-input' };
+      for (const path of ['/preview', '']) {
+        const response = await send(path, { ...draft, config: typo });
+        expect(response.status).toBe(400);
+        const { error } = await response.json();
+        expect(error).toContain('articleSelecor');
+        expect(error).not.toContain('private-input');
+      }
+      expect(await prisma.source.count()).toBe(0);
+      const legacy = await prisma.source.create({ data: { ...draft, config: JSON.stringify(typo) } });
+      const [admin] = await (await fetch(url, { headers })).json();
+      expect(admin.configWarnings[0]).toContain('articleSelecor');
+      const path = '/' + legacy.id;
+      expect((await send(path, { config: { ...typo, titleSelector: 'h2' } }, 'PUT')).status).toBe(200);
+      expect((await send(path, { config: { articleSelecor: 'changed' } }, 'PUT')).status).toBe(400);
+      const valid = { articleSelector: '.card' };
+      expect((await send(path, { config: valid }, 'PUT')).status).toBe(200);
+      const changedType = await send(path, { type: 'rss' }, 'PUT');
+      expect(changedType.status).toBe(400);
+      expect((await changedType.json()).error).toContain('articleSelector');
+      expect((await send(path, { type: 'rss', config: null }, 'PUT')).status).toBe(200);
+      expect((await send('', { ...draft, config: valid })).status).toBe(201);
+    } finally {
+      vi.unstubAllEnvs();
+      server.closeAllConnections();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+
+  test('check counts distinct committed originals even when one feed contains successive versions', async () => {
+    await createSource();
+    const item = rawItem({
+      externalId: 'original', url: 'https://example.test/article/1', title: '版本公告',
+      content: '初版', publishedAt: publishedAt()
+    });
+    const updated = { ...item, content: '订正' };
+    mocks.setAdapterItems([item, updated, updated]);
+    await runGamePulseCheck();
+    expect((await listAdminSources())[0]).toMatchObject({
+      _count: { feedItems: 1 },
+      latestCheck: { status: 'healthy', parsedCount: 3, newCount: 1, revisedCount: 0, isBackfill: true }
+    });
+    mocks.setAdapterItems([{ ...updated, title: '标题更正' }, { ...updated, title: '标题再次更正', content: '增补' }]);
+    await runGamePulseCheck();
+    expect((await listAdminSources())[0].latestCheck).toMatchObject({
+      status: 'healthy', parsedCount: 2, newCount: 0, revisedCount: 1, isBackfill: false
+    });
+    mocks.setAdapterItems([{ ...updated, title: '标题再次更正', content: '增补', publishedAt: new Date('2026-10-01T02:00:00Z') }]);
+    await runGamePulseCheck();
+    expect((await listAdminSources())[0].latestCheck).toMatchObject({ parsedCount: 1, newCount: 0, revisedCount: 0 });
+    await prisma.analysisTask.deleteMany();
+    await prisma.feedItem.updateMany({ data: { eventArchived: true } });
+    mocks.setAdapterItems([{ ...updated, title: '归档原文更正' }]);
+    await runGamePulseCheck();
+    expect((await listAdminSources())[0].latestCheck).toMatchObject({ parsedCount: 1, newCount: 0, revisedCount: 1 });
+    expect(await prisma.analysisTask.count()).toBe(0);
+  });
+
   test('establishes a first-harvest baseline only after non-empty success and preserves it on recrawl', async () => {
     const source = await createSource();
     await runGamePulseCheck();
     expect((await prisma.source.findUniqueOrThrow({ where: { id: source.id } })).firstIngestAt).toBeNull();
+    expect((await listAdminSources())[0].latestCheck).toMatchObject({ parsedCount: 0, newCount: 0, revisedCount: 0, isBackfill: false });
 
     const old = rawItem({
       externalId: 'baseline',
@@ -398,6 +529,7 @@ describe('real SQLite collection and analysis acceptance', () => {
       createdAt: old.createdAt, publishedAt: old.publishedAt, url: old.url
     });
     expect(await prisma.analysis.findUniqueOrThrow({ where: { feedItemId: old.id } })).toEqual(before);
+    expect((await listAdminSources())[0].latestCheck).toMatchObject({ parsedCount: 1, newCount: 0, revisedCount: 0 });
     expect(await prisma.analysisTask.count({ where: { feedItemId: old.id } })).toBe(0);
     mocks.setAdapterItems([{ ...item, content: '真正的来源更正' }]);
     await runGamePulseCheck();
@@ -467,9 +599,15 @@ describe('real SQLite collection and analysis acceptance', () => {
     );
 
     expect(await runGamePulseCheck()).toMatchObject({ failedSources: 1, newItems: 1 });
+    expect((await listAdminSources())[0].latestCheck).toMatchObject({
+      status: 'failed', parsedCount: 2, newCount: 1, revisedCount: 0, isBackfill: true
+    });
     expect(await prisma.feedItem.count({ where: { sourceId: source.id } })).toBe(1);
     await prisma.$executeRawUnsafe(`DROP TRIGGER ${FAIL_TASK_TRIGGER}`);
     expect(await runGamePulseCheck()).toMatchObject({ failedSources: 0, newItems: 1 });
+    expect((await listAdminSources())[0].latestCheck).toMatchObject({
+      status: 'healthy', parsedCount: 2, newCount: 1, revisedCount: 0, isBackfill: true
+    });
     expect(await prisma.feedItem.count({ where: { sourceId: source.id } })).toBe(2);
   });
 
@@ -508,6 +646,7 @@ describe('real SQLite collection and analysis acceptance', () => {
     expect(result.failedSources).toBe(1);
     const latest = await prisma.feedItem.findUniqueOrThrow({ where: { id: seeded.id } });
     expect(latest.content).toBe(originalContent);
+    expect((await listAdminSources())[0].latestCheck).toMatchObject({ status: 'failed', parsedCount: 1, newCount: 0, revisedCount: 0 });
     expect(await prisma.analysisTask.count({ where: { feedItemId: seeded.id } })).toBe(0);
   });
 

@@ -49,7 +49,9 @@ describe('source health reflects the actual RSSHub response', () => {
     expect(sources[0]).toMatchObject({ healthStatus: 'failed', lastSuccessAt: previousSuccess });
     expect(sources[0].lastError).toContain('HTTP 503');
     expect(sources[0].lastCheckedAt).toBeInstanceOf(Date);
-    expect(healthLogs[0].status).toBe('failed');
+    expect(healthLogs[0]).toMatchObject({
+      status: 'failed', parsedCount: null, newCount: null, revisedCount: null, isBackfill: null
+    });
   });
 
   test('a valid empty feed is a successful check with zero new items', async () => {
@@ -58,6 +60,8 @@ describe('source health reflects the actual RSSHub response', () => {
     expect(result).toMatchObject({ newItems: 0, failedSources: 0 });
     expect(sources[0]).toMatchObject({ healthStatus: 'healthy', lastError: null });
     expect(sources[0].lastSuccessAt!.getTime()).toBeGreaterThan(previousSuccess.getTime());
-    expect(healthLogs[0].status).toBe('healthy');
+    expect(healthLogs[0]).toMatchObject({
+      status: 'healthy', parsedCount: 0, newCount: 0, revisedCount: 0, isBackfill: false
+    });
   });
 });

@@ -11,6 +11,7 @@ export interface SourceDraft {
   uid: string;
   url: string;
   route: string;
+  config: string;
   isOfficial: boolean;
 }
 
@@ -51,6 +52,27 @@ export interface AdminDrawerProps {
   onSaveCookie: () => void;
 }
 
+function LatestSourceCheck({ source }: { source: Source }) {
+  const check = source.latestCheck;
+  const time = check?.checkedAt ?? source.lastCheckedAt;
+  if (!time) return <span>尚未检查</span>;
+  const status = check?.status ?? source.healthStatus;
+  const label = { healthy: '成功', degraded: '降级', failed: '失败', unknown: '未知' }[status];
+  const checkedAt = new Date(time).toLocaleString('zh-CN', {
+    month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit'
+  });
+  return (
+    <>
+      <span>{checkedAt} · 检查{label}{check?.isBackfill && ' · 首次回填'}</span>
+      {check?.parsedCount == null
+        ? <span>本次暂无计数</span>
+        : <span className={check.parsedCount === 0 ? 'empty-check' : undefined}>
+            解析 {check.parsedCount} · 新增 {check.newCount ?? '—'} · 修订 {check.revisedCount ?? '—'}
+          </span>}
+    </>
+  );
+}
+
 function SourcePreviewPanel({
   preview,
   loading,
@@ -73,7 +95,6 @@ function SourcePreviewPanel({
       <div className="source-preview-message error" role="alert">
         <strong>预览失败</strong>
         <span>{error}</span>
-        <em>请检查 URL、UID、RSSHub route 和源类型是否匹配，再重新测试。</em>
       </div>
     );
   }
@@ -138,7 +159,7 @@ export function AdminDrawer(props: AdminDrawerProps) {
     }
     if (event.key !== 'Tab') return;
     const stops = Array.from(event.currentTarget.querySelectorAll<HTMLElement>(
-      'button:enabled, a[href], input:enabled, select:enabled, textarea:enabled'
+      'button:enabled, a[href], input:enabled, select:enabled, textarea:enabled, summary'
     )).filter(el => el.tabIndex >= 0 && el.getClientRects().length);
     const first = stops[0], last = stops.at(-1);
     if (event.shiftKey ? event.target === first : event.target === last) {
@@ -291,6 +312,20 @@ export function AdminDrawer(props: AdminDrawerProps) {
                     <input type="checkbox" checked={props.sourceDraft.isOfficial} onChange={event => props.setSourceDraft(prev => ({ ...prev, isOfficial: event.target.checked }))} />
                     官方源
                   </label>
+                  <details className="source-config">
+                    <summary>采集配置（可选）</summary>
+                    <textarea
+                      aria-label="采集配置 JSON"
+                      className="admin-input"
+                      spellCheck={false}
+                      rows={3}
+                      value={props.sourceDraft.config}
+                      placeholder={props.sourceDraft.type === 'official_site'
+                        ? '{"articleSelector": ".news-item", "linkSelector": "a"}'
+                        : '{"fetchTimeoutMs": 30000}'}
+                      onChange={event => props.setSourceDraft(prev => ({ ...prev, config: event.target.value }))}
+                    />
+                  </details>
                   <div className="source-form-actions">
                     <button
                       className="action-button"
@@ -302,7 +337,7 @@ export function AdminDrawer(props: AdminDrawerProps) {
                       {props.sourcePreviewLoading ? <LoaderCircle className="h-4 w-4 spin-active" /> : <Eye className="h-4 w-4" />}
                       {props.sourcePreviewLoading ? '试抓取中' : '测试预览'}
                     </button>
-                    <button className="action-button primary">
+                      <button className="action-button primary" disabled={props.sourcePreviewLoading}>
                       <Plus className="h-4 w-4" />
                       添加源
                     </button>
@@ -363,11 +398,13 @@ export function AdminDrawer(props: AdminDrawerProps) {
                       <div>
                         <p>{source.name}</p>
                         <span>{source.game} · {source.type} · {source._count?.feedItems || 0} 条</span>
+                        <LatestSourceCheck source={source} />
                       </div>
                       <button onClick={() => props.onToggleSource(source.id)} className={source.enabled ? 'enabled' : ''}>
                         {source.enabled ? '启用' : '暂停'}
                       </button>
                       {source.lastError && <em>{source.lastError}</em>}
+                      {source.configWarnings?.map(warning => <em key={warning}>{warning}</em>)}
                     </div>
                   ))}
                 </div>

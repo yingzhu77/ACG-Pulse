@@ -4,8 +4,8 @@ import test from 'node:test';
 import ts from 'typescript';
 
 // Use the project's compiler so this suite also runs on the Node 20 CI image.
-async function loadSource(name) {
-  const source = await readFile(new URL(`../src/lib/${name}.ts`, import.meta.url), 'utf8');
+async function loadSource(name, folder = '../src/lib') {
+  const source = await readFile(new URL(`${folder}/${name}.ts`, import.meta.url), 'utf8');
   const { outputText } = ts.transpileModule(source, {
     compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 }
   });
@@ -13,7 +13,7 @@ async function loadSource(name) {
 }
 
 const { FEATURED_GAME_KEY, readFeaturedGame, writeFeaturedGame, resolveFeaturedGame } = await loadSource('featuredPreference');
-const { distinctImpact } = await loadSource('readingCopy');
+const { readingCopy } = await loadSource('readingCopy', '../../server/src/shared');
 const { createEventReadState } = await loadSource('eventReadState');
 const { createFavoriteStore, LEGACY_FAVORITES_KEY } = await loadSource('favoriteStore');
 const { storedValue } = await loadSource('storedValue');
@@ -141,8 +141,21 @@ test('malformed preferences, removed sources and storage denial fall back safely
 test('only show an impact sentence that adds information beyond title and summary', () => {
   const title = '鸣砂邮局宣布 2.0 更新';
   const summary = '鸣砂邮局将于 11 月 20 日发布更新，加入可探索的北站区域。';
-  assert.equal(distinctImpact('鸣砂邮局宣布2.0更新。', summary, title), null);
-  assert.equal(distinctImpact('加入可探索的北站区域！', summary, title), null);
-  assert.equal(distinctImpact('建议关注。', summary, title), null);
-  assert.equal(distinctImpact('已经预约的账号可以直接进入公开测试。', summary, title), '已经预约的账号可以直接进入公开测试。');
+  const displayedImpact = impact => readingCopy({ canonicalTitle: title, summary, editorial: { summaryStatus: 'available', impact } }).impact;
+  assert.equal(displayedImpact('鸣砂邮局宣布2.0更新。'), null);
+  assert.equal(displayedImpact('加入可探索的北站区域！'), null);
+  assert.equal(displayedImpact('建议关注。'), null);
+  assert.equal(displayedImpact('已经预约的账号可以直接进入公开测试。'), '已经预约的账号可以直接进入公开测试。');
+});
+
+test('an absent or unusable summary never shows a stale impact sentence', () => {
+  for (const summaryStatus of ['available', 'insufficient', 'failed', 'pending', 'unavailable']) {
+    const copy = readingCopy({
+      canonicalTitle: '公告', summary: summaryStatus === 'available' ? '  ' : '旧摘要',
+      editorial: { summaryStatus, impact: '旧版活动仅限预约用户参加。' }
+    });
+    assert.equal(copy.hasSummary, false);
+    assert.equal(copy.impact, null);
+    assert.match(copy.text, /请查看原文/);
+  }
 });

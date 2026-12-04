@@ -234,6 +234,27 @@ describe('editorial reading cycle with isolated SQLite migrations', () => {
     expect(await readDailyEdition(previously)).toMatchObject({ status: 'empty', stories: [] });
   });
 
+  test('daily Markdown uses the sealed summary and skips generic, repeated or unavailable impact text', async () => {
+    await source('primary');
+    const reasons = ['建议关注。', '公告提供开放时段、资格和参与条件。', '补偿邮件须在周五前领取。'];
+    for (const [index, reason] of reasons.entries()) {
+      const id = `impact-${index}`;
+      await item({ id, title: `版本 1.${index}《试用${index}》更新公告`, discovered: '2026-11-19T05:00:00Z' });
+      await prisma.feedItem.update({ where: { id }, data: { analysis: { update: { reason } } } });
+    }
+    await item({ id: 'no-summary', title: '服务端停服时间调整', discovered: '2026-11-19T07:00:00Z', provider: 'fallback' });
+    await publishDailyEdition(previously, firstClose);
+    const sealed = await readDailyEdition(previously);
+    expect(sealed.stories).toHaveLength(4);
+    expect(sealed.stories.map(entry => entry.editorial.impact)).toEqual(expect.arrayContaining(reasons));
+    await prisma.feedItem.update({ where: { id: 'impact-2' }, data: { analysis: { update: { reason: '后续修改' } } } });
+    const markdown = await fetch(`${base}/reports/export?date=${previously}`).then(response => response.text());
+    expect(markdown.match(/^- 为何重要：.*$/gm)).toEqual(['- 为何重要：补偿邮件须在周五前领取。']);
+    expect(markdown).toContain('未启用模型分析，请查看原文。');
+    for (const entry of sealed.stories) expect(markdown).toContain(entry.sources[0].url);
+    expect(await readDailyEdition(previously)).toEqual(sealed);
+  });
+
   test('returns the same ranked and visible view in both formats, including correction and withdrawal overlays', async () => {
     await source('primary');
     await item({ id: 'art-one', title: '版本 1.3《巡海》更新公告', discovered: '2026-11-19T05:00:00Z' });
@@ -263,7 +284,12 @@ describe('editorial reading cycle with isolated SQLite migrations', () => {
     expect(await fetch(jsonUrl).then(response => response.json())).toMatchObject({
       stories: [{ canonicalTitle: '更正后的标题', editorial: { correctedAt: expect.any(String) } }]
     });
-    expect(await fetch(mdUrl).then(resp => resp.text())).toContain('更正后的标题');
+    const correctedMarkdown = await fetch(mdUrl).then(resp => resp.text());
+    expect(correctedMarkdown).toContain('更正后的标题');
+    expect(correctedMarkdown).toContain('已核对原文。');
+    expect(correctedMarkdown).toContain('已更正');
+    expect(correctedMarkdown).toContain(json.stories[0].sources[0].url);
+    expect(correctedMarkdown).not.toMatch(/巡海|样本摘要|为何重要/);
 
     await prisma.feedItem.update({ where: { id: 'art-one' }, data: { hidden: true } });
     await prisma.feedItem.delete({ where: { id: 'art-one' } });

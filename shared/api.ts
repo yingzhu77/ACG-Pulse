@@ -24,6 +24,15 @@ export interface Source {
   lastCheckedAt: string | null;
   lastError: string | null;
   _count?: { feedItems: number };
+  configWarnings?: string[];
+  latestCheck?: {
+    checkedAt: string;
+    status: 'healthy' | 'degraded' | 'failed';
+    parsedCount: number | null;
+    newCount: number | null;
+    revisedCount: number | null;
+    isBackfill: boolean | null;
+  } | null;
 }
 
 export interface SourcePreviewDraft {

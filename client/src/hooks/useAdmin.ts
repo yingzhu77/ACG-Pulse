@@ -1,7 +1,31 @@
 import { useState, useEffect, useCallback } from 'react';
 import { adminApi, tokenStore, UnauthorizedError, type AnalysisQueueOverview, type OperationalMetrics, type Source, type SourcePreviewResponse } from '../services/api';
+import type { SourceDraft } from '../components/AdminDrawer';
 
 type ShowToast = (type: 'success' | 'error', message: string) => void;
+
+const emptyDraft: SourceDraft = {
+  name: '', game: '', type: 'bilibili_video', uid: '', url: '', route: '', config: '', isOfficial: false
+};
+
+function sourcePayload(draft: SourceDraft) {
+  let config: object = {};
+  if (draft.config.trim()) {
+    try {
+      config = JSON.parse(draft.config);
+    } catch {
+      throw new Error('采集配置的 JSON 格式有误，请检查双引号和逗号。');
+    }
+    if (!config || typeof config !== 'object' || Array.isArray(config)) {
+      throw new Error('采集配置应为 JSON 对象。');
+    }
+  }
+  return {
+    ...draft,
+    url: draft.url || (draft.uid ? `https://space.bilibili.com/${draft.uid}` : ''),
+    config: JSON.stringify({ itemKind: draft.isOfficial ? 'official_post' : 'creator_video', ...config })
+  };
+}
 
 export function useAdmin(showToast: ShowToast, loadPublicData: () => Promise<void>) {
   const [adminOpen, setAdminOpen] = useState(false);
@@ -12,15 +36,8 @@ export function useAdmin(showToast: ShowToast, loadPublicData: () => Promise<voi
   const [operationalMetrics, setOperationalMetrics] = useState<OperationalMetrics | null>(null);
   const [operationalMetricsLoading, setOperationalMetricsLoading] = useState(false);
   const [operationalMetricsError, setOperationalMetricsError] = useState('');
-  const [sourceDraft, setSourceDraft] = useState({
-    name: '',
-    game: '',
-    type: 'bilibili_video',
-    uid: '',
-    url: '',
-    route: '',
-    isOfficial: false
-  });
+  const [sourceDraft, setSourceDraft] = useState(emptyDraft);
+  const [previewedDraft, setPreviewedDraft] = useState<SourceDraft | null>(null);
   const [sourcePreview, setSourcePreview] = useState<SourcePreviewResponse | null>(null);
   const [sourcePreviewLoading, setSourcePreviewLoading] = useState(false);
   const [sourcePreviewError, setSourcePreviewError] = useState('');
@@ -32,6 +49,8 @@ export function useAdmin(showToast: ShowToast, loadPublicData: () => Promise<voi
     tokenStore.clear();
     setAdminToken(null);
     setAdminSources([]);
+    setSourceDraft(emptyDraft);
+    setPreviewedDraft(null);
     setAnalysisQueue(null);
     setOperationalMetrics(null);
     setOperationalMetricsError('');
@@ -108,11 +127,10 @@ export function useAdmin(showToast: ShowToast, loadPublicData: () => Promise<voi
       setAdminToken(result.token);
       setPassword('');
       showToast('success', '后台已解锁');
-      await Promise.all([loadAdminSources(), loadAnalysisQueue(), loadOperationalMetrics()]);
     } catch (error) {
       showToast('error', error instanceof Error ? error.message : '登录失败');
     }
-  }, [password, showToast, loadAdminSources, loadAnalysisQueue, loadOperationalMetrics]);
+  }, [password, showToast]);
 
   const handleSeedDefaults = useCallback(async () => {
     if (!adminToken) {
@@ -181,12 +199,8 @@ export function useAdmin(showToast: ShowToast, loadPublicData: () => Promise<voi
   const handleCreateSource = useCallback(async (event: React.FormEvent) => {
     event.preventDefault();
     try {
-      await adminApi.createSource({
-        ...sourceDraft,
-        url: sourceDraft.url || (sourceDraft.uid ? `https://space.bilibili.com/${sourceDraft.uid}` : ''),
-        config: JSON.stringify({ itemKind: sourceDraft.isOfficial ? 'official_post' : 'creator_video' })
-      });
-      setSourceDraft({ name: '', game: '', type: 'bilibili_video', uid: '', url: '', route: '', isOfficial: false });
+      await adminApi.createSource(sourcePayload(sourceDraft));
+      setSourceDraft(emptyDraft);
       setSourcePreview(null);
       setSourcePreviewError('');
       showToast('success', '数据源已添加');
@@ -202,15 +216,11 @@ export function useAdmin(showToast: ShowToast, loadPublicData: () => Promise<voi
       return;
     }
     setSourcePreviewLoading(true);
+    setPreviewedDraft(sourceDraft);
     setSourcePreviewError('');
     setSourcePreview(null);
     try {
-      const preview = await adminApi.previewSource({
-        ...sourceDraft,
-        url: sourceDraft.url || (sourceDraft.uid ? `https://space.bilibili.com/${sourceDraft.uid}` : ''),
-        config: JSON.stringify({ itemKind: sourceDraft.isOfficial ? 'official_post' : 'creator_video' }),
-        limit: 5
-      });
+      const preview = await adminApi.previewSource({ ...sourcePayload(sourceDraft), limit: 5 });
       setSourcePreview(preview);
     } catch (error) {
       if (error instanceof UnauthorizedError) {
@@ -274,9 +284,9 @@ export function useAdmin(showToast: ShowToast, loadPublicData: () => Promise<voi
     loadOperationalMetrics,
     sourceDraft,
     setSourceDraft,
-    sourcePreview,
+    sourcePreview: previewedDraft === sourceDraft ? sourcePreview : null,
     sourcePreviewLoading,
-    sourcePreviewError,
+    sourcePreviewError: previewedDraft === sourceDraft ? sourcePreviewError : '',
     followUrl,
     setFollowUrl,
     followName,

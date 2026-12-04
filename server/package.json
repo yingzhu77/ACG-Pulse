@@ -15,7 +15,8 @@
     "db:push": "prisma db push",
     "test": "vitest run",
     "test:watch": "vitest",
-    "repair:events": "node --import tsx scripts/repair-events.ts"
+    "repair:events": "node --import tsx scripts/repair-events.ts",
+    "eval:events": "node --import tsx scripts/eval-events.ts"
   },
   "keywords": [],
   "author": "",

@@ -16,7 +16,11 @@ router.get('/source-health-history', async (_req, res) => {
         where: { checkedAt: { gte: oneDayAgo } },
         orderBy: { checkedAt: 'desc' },
         take: 50,
-        include: { source: { select: { name: true, game: true } } }
+        // Per-check ingestion totals are exposed through the admin source list.
+        select: {
+          id: true, sourceId: true, status: true, error: true, checkedAt: true,
+          source: { select: { name: true, game: true } }
+        }
       }),
       prisma.sourceHealthLog.groupBy({
         by: ['sourceId', 'status'],

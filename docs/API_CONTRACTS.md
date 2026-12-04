@@ -106,6 +106,8 @@
 
 ### `GET /api/public/reports/daily?date=YYYY-MM-DD`
 
+精选与日报网页、日报 Markdown 共用摘要提示及“为何重要”的判断。有可用摘要时才展示附加理由，过滤空泛建议、标题或摘要的重复表述。具体补偿时限等新增信息仍展示。JSON 保留原始编辑字段，展示时使用当前公开的更正和撤回结果。
+
 默认读取上海时间昨天。状态：`pending` 没有刊期、`failed` 暂时未能出刊、`empty` 已确认无入选内容、`published` 已出刊。读取不触发出刊。支持 `game`、`category`、逗号分隔的 `importance`。
 
 档案目录 `GET /api/public/reports/editions?before=YYYY-MM-DD` 按日期倒序，每页最多 30 期。`nextBefore` 可用于读取更早一页。每期带有 `date`、`status`、`publishedAt`、`visibleCount` 和 `headline`。计数只含当前可见的快照事件，头条取原刊顺序中的首条可见事件并应用公开更正。全部撤回的已出刊日报仍为 `published`，计数为 0，头条为 `null`。`empty`、`failed` 保留各自状态，未形成刊期的日期由日报详情返回 `pending`。
@@ -184,6 +186,17 @@ query：
 - `POST /api/admin/sources/follow-url`
 
 响应 DTO：`Source` 或 `Source[]`。
+
+管理端 `GET /api/admin/sources` 为每个来源附加 `configWarnings: string[]` 和 `latestCheck`。没有对应本轮的日志时，`latestCheck` 为 `null`。有日志时包含 `checkedAt`、`status` 以及以下四项。旧日志和解析完成前失败的检查中，这四项均为 `null`。公开健康历史沿用原字段。
+
+| 字段 | 含义 |
+| --- | --- |
+| `parsedCount` | 适配器返回的条数，含重复项。正常返回空列表时为 0 |
+| `newCount` | 已成功提交的新增原文数，按原文 ID 去重 |
+| `revisedCount` | 标题或所存正文改变的既有原文数。同一轮新建后又修改的只计新增。仅换身份键、时间、封面或作者不计修订 |
+| `isBackfill` | 该轮是否按首次非空导入处理 |
+
+部分写入失败仍返回此前已提交的计数，需结合检查状态阅读。预览与创建按来源类型检查 `config` 的字段名，未知或不适用的字段返回 400，并指出有问题的字段。更新时按变更后的类型和配置组合检查。同类型的历史扩展字段可原样保留，管理列表会显示诊断提示。切换类型时可在同一请求中传入新配置或用 `null` 清除。
 
 约束：
 

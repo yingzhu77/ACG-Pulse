@@ -19,6 +19,7 @@ import { splitEventItem } from '../services/events.js';
 import {
   CreateSourceSchema,
   SourcePreviewSchema,
+  sourceConfigWarnings,
   UpdateSourceSchema,
   FollowUrlSchema,
   ReanalyzeSchema,
@@ -29,6 +30,7 @@ import {
   validateOrThrow
 } from '../validation.js';
 import { previewSource, SourcePreviewError, sanitizeErrorMessage } from '../services/sourcePreview.js';
+import { listAdminSources } from '../services/sourceChecks.js';
 
 // Login brute-force protection
 const loginAttempts = new Map<string, { count: number; resetAt: number }>();
@@ -74,15 +76,9 @@ export function createAdminRouter(io: Server): Router {
 
   router.get('/sources', async (_req, res) => {
     try {
-      const sources = await prisma.source.findMany({
-        orderBy: [{ enabled: 'desc' }, { game: 'asc' }, { priority: 'asc' }],
-        include: {
-          _count: {
-            select: { feedItems: true }
-          }
-        }
-      });
-      res.json(sources);
+      res.setHeader('Cache-Control', 'no-store');
+      const sources = await listAdminSources();
+      res.json(sources.map(source => ({ ...source, configWarnings: sourceConfigWarnings(source) })));
     } catch (error) {
       console.error('Fetch sources failed:', error);
       res.status(500).json({ error: 'Failed to fetch sources' });
@@ -102,6 +98,8 @@ export function createAdminRouter(io: Server): Router {
   router.post('/sources', async (req, res) => {
     try {
       const data = validateOrThrow(CreateSourceSchema, req.body, 'source');
+      const warnings = sourceConfigWarnings(data);
+      if (warnings.length) return res.status(400).json({ error: warnings.join('。') });
       const source = await prisma.source.create({ data });
       res.status(201).json(source);
     } catch (error) {
@@ -114,6 +112,8 @@ export function createAdminRouter(io: Server): Router {
     try {
       const input = validateOrThrow(SourcePreviewSchema, req.body, 'source preview');
       const { limit, ...sourceDraft } = input;
+      const warnings = sourceConfigWarnings(sourceDraft);
+      if (warnings.length) return res.status(400).json({ error: warnings.join('。') });
       res.setHeader('Cache-Control', 'no-store');
       res.json(await previewSource(sourceDraft, limit));
     } catch (error) {
@@ -131,9 +131,14 @@ export function createAdminRouter(io: Server): Router {
   router.put('/sources/:id', async (req, res) => {
     try {
       const data = validateOrThrow(UpdateSourceSchema, req.body, 'source');
-      const source = await prisma.source.update({
-        where: { id: req.params.id },
-        data
+      const source = await prisma.$transaction(async tx => {
+        const where = { id: req.params.id };
+        if (data.type !== undefined || data.config !== undefined) {
+          const current = await tx.source.findUniqueOrThrow({ where, select: { type: true, config: true } });
+          const warnings = sourceConfigWarnings({ ...current, ...data }, current);
+          if (warnings.length) throw new Error(warnings.join('。'));
+        }
+        return tx.source.update({ where, data });
       });
       res.json(source);
     } catch (error) {
